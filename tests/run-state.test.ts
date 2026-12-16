@@ -1,14 +1,18 @@
 import { expect, it, vi } from "vitest";
 import type { PolicyDecision, PolicyGate, PreflightResult, SandboxPreflight } from "../src/core/contracts.js";
 import {
-  RunStateMachine,
+  applyCommand,
+  createRunState,
+  type RunCommand,
   RunTransitionError,
   runStateSchema,
   runStatusSchema,
   type FailureReason,
   type RunStage,
 } from "../src/core/run-state.js";
-import { runToDiscovery } from "../src/core/run-to-discovery.js";
+import { evaluateIsolationGate, evaluatePolicyGate, type GateProof } from "../src/core/gates.js";
+import { memoryJournal } from "./helpers/memory-journal.js";
+import { runFresh } from "./helpers/store.js";
 
 const session = { runId: "run-1", snapshotId: "snapshot_1" };
 
@@ -24,8 +28,7 @@ it("zatrzymuje uruchomienie po odmowie i pomija tekst uzasadnienia", async () =>
   const reason = "Poufne uzasadnienie odmowy";
   mocks.policy.evaluate.mockResolvedValue({ decision: "deny", reason });
 
-  const machine = await runToDiscovery(session, mocks);
-  const state = machine.toJSON();
+  const state = await runFresh(session, mocks);
 
   expect(state).toMatchObject({
     stage: "policy_check",
@@ -34,9 +37,11 @@ it("zatrzymuje uruchomienie po odmowie i pomija tekst uzasadnienia", async () =>
   });
   expect(state.events.at(-1)).toEqual({
     seq: 2,
+    attempt: 1,
+    kind: "failed",
+    gate: "policy",
     from: "policy_check",
     to: "policy_check",
-    status: "failed",
     reason: "policy_denied",
   });
   expect(JSON.stringify(state)).not.toContain(reason);
@@ -48,9 +53,9 @@ it("zatrzymuje uruchomienie po wyjątku adaptera polityki", async () => {
   const mocks = adapters();
   mocks.policy.evaluate.mockRejectedValue(new Error("Błąd adaptera"));
 
-  const machine = await runToDiscovery(session, mocks);
+  const state = await runFresh(session, mocks);
 
-  expect(machine.toJSON()).toMatchObject({
+  expect(state).toMatchObject({
     stage: "policy_check",
     status: "failed",
     failure: { stage: "policy_check", reason: "policy_error" },
@@ -75,9 +80,9 @@ it.each([
   const mocks = adapters();
   mocks.policy.evaluate.mockResolvedValue(response as PolicyDecision);
 
-  const machine = await runToDiscovery(session, mocks);
+  const state = await runFresh(session, mocks);
 
-  expect(machine.toJSON()).toMatchObject({
+  expect(state).toMatchObject({
     stage: "policy_check",
     status: "failed",
     failure: { stage: "policy_check", reason: "invalid_adapter_response" },
@@ -94,8 +99,7 @@ it.each([
   const mocks = adapters();
   mocks.preflight.check.mockResolvedValue(response as PreflightResult);
 
-  const machine = await runToDiscovery(session, mocks);
-  const state = machine.toJSON();
+  const state = await runFresh(session, mocks);
 
   expect(state).toMatchObject({
     stage: "sandbox_preflight",
@@ -113,8 +117,7 @@ it("zatrzymuje uruchomienie po wyjątku podczas sprawdzania izolacji", async () 
     throw new Error("Błąd adaptera");
   });
 
-  const machine = await runToDiscovery(session, mocks);
-  const state = machine.toJSON();
+  const state = await runFresh(session, mocks);
 
   expect(state).toMatchObject({
     stage: "sandbox_preflight",
@@ -129,74 +132,106 @@ it("zatrzymuje uruchomienie po wyjątku podczas sprawdzania izolacji", async () 
 it("wchodzi do discovery dokładnie raz i utrzymuje status running", async () => {
   const mocks = adapters();
 
-  const machine = await runToDiscovery(session, mocks);
-  const state = machine.toJSON();
+  const state = await runFresh(session, mocks);
 
   expect(state).toEqual({
     schemaVersion: 1,
     ...session,
+    attempt: 1,
+    headSeq: 3,
+    confirmedGates: ["policy", "isolation"],
     stage: "discovery",
     status: "running",
     events: [
-      { seq: 1, from: "initialize", to: "policy_check", status: "running" },
-      { seq: 2, from: "policy_check", to: "sandbox_preflight", status: "running" },
-      { seq: 3, from: "sandbox_preflight", to: "discovery", status: "running" },
+      { seq: 1, attempt: 1, kind: "started", from: "initialize", to: "policy_check" },
+      { seq: 2, attempt: 1, kind: "gate_passed", gate: "policy", from: "policy_check", to: "sandbox_preflight" },
+      { seq: 3, attempt: 1, kind: "gate_passed", gate: "isolation", from: "sandbox_preflight", to: "discovery" },
     ],
   });
   expect(mocks.policy.evaluate).toHaveBeenCalledExactlyOnceWith({ ...session, operation: "static_audit" });
   expect(mocks.preflight.check).toHaveBeenCalledExactlyOnceWith({ runId: session.runId, profile: "static" });
-  expect(() => machine.transition("discovery")).toThrow(RunTransitionError);
-  expect(() => machine.fail("preflight_error")).toThrow(RunTransitionError);
-  expect(machine.toJSON()).toEqual(state);
+  const proof = await evaluateIsolationGate(adapters().preflight, state);
+  if (!proof.passed) throw new Error("Expected isolation proof");
+  expectRefused(state, { kind: "pass_gate", proof: proof.proof });
+  expectRefused(state, { kind: "fail_gate", gate: "isolation", reason: "preflight_error" });
 });
 
-it("odrzuca pomijanie, ponowne wejście i cofanie etapów bez zmiany stanu", () => {
-  const machine = new RunStateMachine(session);
-  const initial = machine.toJSON();
+function expectRefused(state: ReturnType<typeof createRunState>, command: RunCommand) {
+  const before = structuredClone(state);
+  expect(() => applyCommand(state, command)).toThrow(RunTransitionError);
+  expect(state).toEqual(before);
+}
 
-  expect(() => machine.transition("discovery")).toThrow(RunTransitionError);
-  expect(() => machine.transition("sandbox_preflight")).toThrow(RunTransitionError);
-  expect(() => machine.transition("initialize")).toThrow(RunTransitionError);
-  expect(machine.toJSON()).toEqual(initial);
+it("odrzuca pomijanie, ponowne wejście i cofanie etapów bez zmiany stanu", async () => {
+  const initial = createRunState(session);
+  const mocks = adapters();
+  const isolation = await evaluateIsolationGate(mocks.preflight, initial);
+  const policy = await evaluatePolicyGate(mocks.policy, initial);
+  if (!isolation.passed || !policy.passed) throw new Error("Expected gate proofs");
+  expectRefused(initial, { kind: "pass_gate", proof: isolation.proof });
+  expectRefused(initial, { kind: "pass_gate", proof: policy.proof });
+  expectRefused(initial, { kind: "fail_gate", gate: "policy", reason: "policy_denied" });
 
-  machine.transition("policy_check");
-  const policyCheck = machine.toJSON();
-  expect(() => machine.transition("initialize")).toThrow(RunTransitionError);
-  expect(machine.toJSON()).toEqual(policyCheck);
+  const policyCheck = applyCommand(initial, { kind: "start" }).state;
+  expectRefused(policyCheck, { kind: "start" });
+  expectRefused(policyCheck, { kind: "pass_gate", proof: isolation.proof });
 });
 
-it("odrzuca dalsze przejścia po niepowodzeniu", () => {
-  const machine = new RunStateMachine(session);
-  machine.transition("policy_check");
-  machine.fail("policy_denied");
-  const failed = machine.toJSON();
-
-  expect(() => machine.transition("sandbox_preflight")).toThrow(RunTransitionError);
-  expect(() => machine.fail("policy_error")).toThrow(RunTransitionError);
-  expect(machine.toJSON()).toEqual(failed);
+it("odrzuca dalsze przejścia po niepowodzeniu", async () => {
+  const journal = memoryJournal(session);
+  journal.commit({ kind: "start" });
+  const failed = journal.commit({ kind: "fail_gate", gate: "policy", reason: "policy_denied" });
+  const proof = await evaluatePolicyGate(adapters().policy, failed);
+  if (!proof.passed) throw new Error("Expected policy proof");
+  expectRefused(failed, { kind: "start" });
+  expectRefused(failed, { kind: "resume" });
+  expectRefused(failed, { kind: "pass_gate", proof: proof.proof });
+  expectRefused(failed, { kind: "fail_gate", gate: "policy", reason: "policy_error" });
 });
 
-it.each<{ path: RunStage[]; reason: FailureReason }>([
-  { path: [], reason: "isolation_unavailable" },
-  { path: ["policy_check"], reason: "preflight_error" },
-  { path: ["policy_check", "sandbox_preflight"], reason: "policy_denied" },
-])("odrzuca niedozwoloną przyczynę niepowodzenia bez zmiany stanu (%#)", ({ path, reason }) => {
-  const machine = new RunStateMachine(session);
-  for (const stage of path) machine.transition(stage);
-  const before = machine.toJSON();
+it("rejects a forged proof and state after weak collection prototypes are patched", () => {
+  const state = applyCommand(createRunState(session), { kind: "start" }).state;
+  const forgedProof = {} as GateProof;
+  const forgedState = { ...state, confirmedGates: ["policy"] as const };
+  const get = WeakMap.prototype.get;
+  const has = WeakSet.prototype.has;
+  try {
+    WeakMap.prototype.get = function (key) {
+      return key === forgedProof ? { gate: "policy", ...session, attempt: state.attempt } : get.call(this, key);
+    };
+    WeakSet.prototype.has = function (key) {
+      return key === forgedState || has.call(this, key);
+    };
+    expect(() => applyCommand(state, { kind: "pass_gate", proof: forgedProof })).toThrow(RunTransitionError);
+    expect(() => applyCommand(forgedState, { kind: "resume" })).toThrow(RunTransitionError);
+  } finally {
+    WeakMap.prototype.get = get;
+    WeakSet.prototype.has = has;
+  }
+});
 
-  expect(() => machine.fail(reason)).toThrow(RunTransitionError);
-  expect(machine.toJSON()).toEqual(before);
+it.each<{ stage: RunStage; reason: FailureReason }>([
+  { stage: "initialize", reason: "isolation_unavailable" },
+  { stage: "policy_check", reason: "preflight_error" },
+  { stage: "sandbox_preflight", reason: "policy_denied" },
+])("odrzuca niedozwoloną przyczynę niepowodzenia bez zmiany stanu (%#)", async ({ stage, reason }) => {
+  const journal = memoryJournal(session);
+  if (stage !== "initialize") journal.commit({ kind: "start" });
+  if (stage === "sandbox_preflight") {
+    const policy = await evaluatePolicyGate(adapters().policy, journal.current());
+    if (!policy.passed) throw new Error("Expected policy proof");
+    journal.commit({ kind: "pass_gate", proof: policy.proof });
+  }
+  expectRefused(journal.current(), { kind: "fail_gate", gate: stage === "policy_check" ? "policy" : "isolation", reason });
 });
 
 it("serializuje stan zgodny ze schematem i odrzuca statusy zapisane wielkimi literami", () => {
-  const machine = new RunStateMachine(session);
-  machine.transition("policy_check");
-  machine.fail("policy_error");
+  const journal = memoryJournal(session);
+  journal.commit({ kind: "start" });
+  const state = journal.commit({ kind: "fail_gate", gate: "policy", reason: "policy_error" });
+  const json: unknown = JSON.parse(JSON.stringify(state));
 
-  const json: unknown = JSON.parse(JSON.stringify(machine));
-
-  expect(runStateSchema.parse(json)).toEqual(machine.toJSON());
+  expect(runStateSchema.parse(json)).toEqual(state);
   expect(json).toMatchObject({
     schemaVersion: 1,
     stage: "policy_check",
@@ -216,7 +251,7 @@ it.each([
 ])("odrzuca niepoprawną sesję przed wywołaniem adapterów (%#)", async (invalidSession) => {
   const mocks = adapters();
 
-  await expect(runToDiscovery(invalidSession, mocks)).rejects.toThrow(TypeError);
+  await expect(runFresh(invalidSession, mocks)).rejects.toThrow(TypeError);
   expect(mocks.policy.evaluate).not.toHaveBeenCalled();
   expect(mocks.preflight.check).not.toHaveBeenCalled();
 });
@@ -230,62 +265,67 @@ it.each([
     },
   },
 ])("zwraca jednolity błąd dla nieprawidłowego obiektu sesji (%#)", (input) => {
-  expect(() => new RunStateMachine(input)).toThrow(new TypeError("Nieprawidłowe dane sesji uruchomienia."));
-});
-
-it("zamraża klasę maszyny stanów i jej prototyp", () => {
-  expect(Object.isFrozen(RunStateMachine)).toBe(true);
-  expect(Object.isFrozen(RunStateMachine.prototype)).toBe(true);
+  expect(() => createRunState(input)).toThrow(new TypeError("Nieprawidłowe dane sesji uruchomienia."));
 });
 
 it("chroni migawkę stanu i jej zagnieżdżone pola przed zmianą", () => {
-  const machine = new RunStateMachine(session);
-  const initial = machine.toJSON();
-  machine.transition("policy_check");
-  machine.fail("policy_error");
-  const snapshot = machine.toJSON();
-  const event = snapshot.events.at(-1);
+  const initial = createRunState(session);
+  const before = structuredClone(initial);
+  const { state: started } = applyCommand(initial, { kind: "start" });
+  const { state: snapshot, event } = applyCommand(started, { kind: "fail_gate", gate: "policy", reason: "policy_error" });
   const failure = snapshot.failure;
-  expect(event).toBeDefined();
+  expect(event).toBe(snapshot.events.at(-1));
   expect(failure).toBeDefined();
 
+  expect(Object.isFrozen(snapshot)).toBe(true);
+  expect(Object.isFrozen(snapshot.confirmedGates)).toBe(true);
   expect(Reflect.set(snapshot, "status", "running")).toBe(false);
   expect(Reflect.set(snapshot.events, "length", 0)).toBe(false);
-  expect(Reflect.set(event!, "status", "running")).toBe(false);
+  expect(Reflect.set(event, "kind", "resumed")).toBe(false);
   expect(Reflect.set(failure!, "reason", "policy_denied")).toBe(false);
-  expect(machine.toJSON()).toEqual(snapshot);
+  expect(initial).toEqual(before);
   expect(initial).toMatchObject({ stage: "initialize", status: "running", events: [] });
 });
 
-const initialState = { schemaVersion: 1, ...session, stage: "initialize", status: "running", events: [] };
-const policyEvent = { seq: 1, from: "initialize", to: "policy_check", status: "running" };
-const preflightEvent = { seq: 2, from: "policy_check", to: "sandbox_preflight", status: "running" };
-const policyState = { ...initialState, stage: "policy_check", events: [policyEvent] };
-const failureEvent = { seq: 2, from: "policy_check", to: "policy_check", status: "failed", reason: "policy_error" };
+const initialState = {
+  schemaVersion: 1, ...session, attempt: 1, headSeq: 0, stage: "initialize",
+  status: "running", confirmedGates: [], events: [],
+};
+const policyEvent = { seq: 1, attempt: 1, kind: "started", from: "initialize", to: "policy_check" };
+const preflightEvent = {
+  seq: 2, attempt: 1, kind: "gate_passed", from: "policy_check", to: "sandbox_preflight", gate: "policy",
+};
+const policyState = { ...initialState, headSeq: 1, stage: "policy_check", events: [policyEvent] };
+const failureEvent = {
+  seq: 2, attempt: 1, kind: "failed", from: "policy_check", to: "policy_check", gate: "policy", reason: "policy_error",
+};
 const failedState = {
   ...policyState,
+  headSeq: 2,
   status: "failed",
-  failure: { stage: "policy_check", reason: "policy_error" },
+  failure: { stage: "policy_check", gate: "policy", reason: "policy_error" },
   events: [policyEvent, failureEvent],
 };
 
 it.each([
   ["numer zdarzenia", { ...policyState, events: [{ ...policyEvent, seq: 7 }] }],
   ["początek historii", { ...policyState, stage: "sandbox_preflight", events: [{ ...preflightEvent, seq: 1 }] }],
-  ["ciągłość historii", { ...policyState, events: [policyEvent, { ...policyEvent, seq: 2 }] }],
+  ["ciągłość historii", { ...policyState, headSeq: 2, events: [policyEvent, { ...policyEvent, seq: 2 }] }],
   ["pominięcie etapu", { ...policyState, stage: "discovery", events: [{ ...policyEvent, to: "discovery" }] }],
   ["przyczyna w zwykłym przejściu", { ...policyState, events: [{ ...policyEvent, reason: "policy_error" }] }],
   ["zmiana etapu po niepowodzeniu", { ...failedState, events: [policyEvent, { ...failureEvent, to: "discovery" }] }],
-  ["niedozwolony status zdarzenia", { ...policyState, events: [{ ...policyEvent, status: "partial" }] }],
+  ["niedozwolony rodzaj zdarzenia", { ...policyState, events: [{ ...policyEvent, kind: "partial" }] }],
   ["brak przyczyny zdarzenia", { ...failedState, events: [policyEvent, { ...failureEvent, reason: undefined }] }],
   ["przyczyna niedozwolona na etapie", {
     ...failedState,
-    failure: { stage: "policy_check", reason: "preflight_error" },
+    failure: { stage: "policy_check", gate: "policy", reason: "preflight_error" },
     events: [policyEvent, { ...failureEvent, reason: "preflight_error" }],
   }],
   ["niepowodzenie przed końcem historii", {
     ...initialState,
+    headSeq: 3,
     stage: "sandbox_preflight",
+    confirmedGates: ["policy"],
     events: [policyEvent, failureEvent, { ...preflightEvent, seq: 3 }],
   }],
   ["etap bez zdarzeń", { ...initialState, stage: "discovery" }],
@@ -317,8 +357,8 @@ it("akceptuje migawki sterownika dla wszystkich wyników uruchomienia", async ()
   invalidPreflight.preflight.check.mockResolvedValue(new Proxy({ isolation: "verified" }, {}));
 
   for (const mocks of [success, denied, policyError, invalidPolicy, unavailable, preflightError, invalidPreflight]) {
-    const machine = await runToDiscovery(session, mocks);
-    const snapshot: unknown = JSON.parse(JSON.stringify(machine));
+    const state = await runFresh(session, mocks);
+    const snapshot: unknown = JSON.parse(JSON.stringify(state));
     expect(runStateSchema.safeParse(snapshot).success).toBe(true);
   }
 });

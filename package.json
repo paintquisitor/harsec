@@ -12,10 +12,11 @@
   "scripts": {
     "build": "tsc",
     "test": "vitest run",
-    "check": "npm run build && npm test && node dist/cli/index.js check-config"
+    "check": "npm run build && npm test && node dist/cli/index.js check-config && tsc -p tsconfig.test.json"
   },
   "dependencies": {
     "commander": "^15.1.0",
+    "drizzle-orm": "1.0.0-rc.6",
     "yaml": "^2.9.1",
     "zod": "^4.6.7"
   },
