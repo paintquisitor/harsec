@@ -35,7 +35,9 @@ Adaptery implementują kontrakty z core. Model może proponować zadania, ale ni
 
 - **§8 i §11** — w MVP po DISCOVERY następuje PLAN. Osobny THREAT_MODELING wchodzi z rozszerzeniami.
 - **§11, §17 i §19** — wznowienie na atrapach należy do etapu 1. Etap 4 weryfikuje je na pełnej ścieżce.
+- **§4 i §17** — stan sesji zapisuje Drizzle ORM 1.0.0-rc.6 przez sterownik `node:sqlite`. Ręcznie pisane DDL definiuje `STRICT`, `WITHOUT ROWID` i triggery poza migracjami drizzle-kit, ponieważ Drizzle nie wyraża tych elementów schematu. Blokada SQLite `EXCLUSIVE` ogranicza dostęp do pliku stanu do jednego procesu. Przy każdym wznowieniu runtime ponownie sprawdza politykę i izolację.
 - **§11 i §19** — benchmark wymagany przez Gate 1 wykonać przed zamknięciem MVP. Etap 8 rozszerza pomiary i automatyzuje je w CI.
+- Po otwarciu połączenia SQLite proces harnessu nie może otwierać pliku bazy stanu ani plików `-wal`, `-shm` i `-journal` poza tym połączeniem, ponieważ zamknięcie dodatkowego deskryptora może zwolnić blokady POSIX, a kopie należy tworzyć przez `VACUUM INTO` lub API kopii zapasowej SQLite.
 - **§9 i §17** — proponowany zapis statusów w JSON to małe litery. Status audytu, zadania i ustalenia mają osobne schematy.
 
 ## Decyzje architektoniczne na start
@@ -54,6 +56,8 @@ Przeczytaj V2, szczególnie §15–19. Zacznij od jednego zadania etapu 1. Zaimp
 Odbiór wymaga, aby odmowa polityki pomijała preflight, niedostępna izolacja kończyła przebieg jako FAILED, a udany preflight dopuszczał dokładnie jedno przejście do DISCOVERY. Sprawdź również odrzucenie próby pominięcia etapu. Uruchom `npm run check` i podaj wynik. Nie oznaczaj całego etapu jako ukończonego.
 
 **Status (2026-12-16):** zadanie wykonane i odebrane po review kodu, bezpieczeństwa i QA. Kod w `src/core/run-state.ts`, `run-to-discovery.ts` i `contracts.ts`, testy w `tests/run-state*.test.ts`. Etap 1 pozostaje otwarty, Gate 0 również.
+
+**Status trwałej sesji (2026-12-16)** — zaimplementowano i przetestowano na atrapach dziennik zdarzeń, checkpointy i wznowienie sesji. Etap 1 i Gate 0 pozostają otwarte.
 
 Następne zadania w kolejności zależności
 

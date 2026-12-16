@@ -1,82 +1,34 @@
-import { types } from "node:util";
-import type { z } from "zod";
-import { policyDecisionSchema, preflightResultSchema, type PolicyGate, type SandboxPreflight } from "./contracts.js";
-import { RunStateMachine } from "./run-state.js";
+import type { PolicyGate, SandboxPreflight } from "./contracts.js";
+import { evaluateIsolationGate, evaluatePolicyGate } from "./gates.js";
+import type { RunJournal } from "./run-journal.js";
+import { nextStep, RunTransitionError, type RunState } from "./run-state.js";
 
-function readAdapterObject(response: unknown): Record<string, unknown> | undefined {
-  if (types.isProxy(response)) return;
-  if (typeof response !== "object" || response === null) return;
-  const prototype = Object.getPrototypeOf(response);
-  if (prototype !== Object.prototype && prototype !== null) return;
-
-  // Schemat sprawdza również dodatkowe pola niewidoczne dla Object.keys.
-  const data: Record<string, unknown> = Object.create(null);
-  for (const key of Reflect.ownKeys(response)) {
-    const property = Object.getOwnPropertyDescriptor(response, key);
-    if (typeof key !== "string" || !property || !Object.hasOwn(property, "value")) return;
-    data[key] = property.value;
-  }
-  return data;
-}
-
-async function checkAdapter<T>(
-  call: () => Promise<unknown>,
-  schema: z.ZodType<T>,
-  errorReason: "policy_error" | "preflight_error",
-) {
-  let response: unknown;
-  try {
-    response = await call();
-  } catch {
-    return { reason: errorReason } as const;
-  }
-
-  try {
-    const parsed = schema.safeParse(readAdapterObject(response));
-    if (parsed.success) return { result: parsed.data };
-  } catch {
-    // Odczyt nieufnego obiektu może zgłosić wyjątek.
-  }
-  return { reason: "invalid_adapter_response" } as const;
-}
-
-export async function runToDiscovery(
-  session: unknown,
+export async function driveToDiscovery(
+  journal: RunJournal,
   { policy, preflight }: { policy: PolicyGate; preflight: SandboxPreflight },
-): Promise<RunStateMachine> {
-  const machine = new RunStateMachine(session);
-  const { runId, snapshotId } = machine.toJSON();
-
-  machine.transition("policy_check");
-  const policyCheck = await checkAdapter(
-    () => policy.evaluate({ runId, snapshotId, operation: "static_audit" }),
-    policyDecisionSchema,
-    "policy_error",
-  );
-  if (policyCheck.reason) {
-    machine.fail(policyCheck.reason);
-    return machine;
+): Promise<RunState> {
+  for (let iteration = 0; iteration < 8; iteration++) {
+    const state = journal.current();
+    const step = nextStep(state);
+    switch (step.kind) {
+      case "terminal":
+      case "ready":
+        return state;
+      case "start":
+        journal.commit({ kind: "start" });
+        break;
+      case "gate": {
+        const { runId, snapshotId, attempt } = state;
+        const context = { runId, snapshotId, attempt };
+        const outcome = await (step.gate === "policy"
+          ? evaluatePolicyGate(policy, context)
+          : evaluateIsolationGate(preflight, context));
+        journal.commit(outcome.passed
+          ? { kind: "pass_gate", proof: outcome.proof }
+          : { kind: "fail_gate", gate: outcome.gate, reason: outcome.reason });
+        break;
+      }
+    }
   }
-  if (policyCheck.result.decision !== "allow") {
-    machine.fail("policy_denied");
-    return machine;
-  }
-
-  machine.transition("sandbox_preflight");
-  const isolationCheck = await checkAdapter(
-    () => preflight.check({ runId, profile: "static" }),
-    preflightResultSchema,
-    "preflight_error",
-  );
-  if (isolationCheck.reason) {
-    machine.fail(isolationCheck.reason);
-    return machine;
-  }
-  if (isolationCheck.result.isolation !== "verified") {
-    machine.fail("isolation_unavailable");
-    return machine;
-  }
-
-  machine.transition("discovery");
-  return machine;
+  throw new RunTransitionError();
 }
