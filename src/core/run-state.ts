@@ -36,8 +36,9 @@ export const runEventSchema = z.discriminatedUnion("kind", [
 ]);
 
 export const checkpointStatusSchema = z.enum(["running", "failed"]);
+export const CHECKPOINT_SCHEMA_VERSION = 1;
 const checkpointFields = z.strictObject({
-  schemaVersion: z.literal(1),
+  schemaVersion: z.literal(CHECKPOINT_SCHEMA_VERSION),
   ...runSessionSchema.shape,
   attempt: attemptSchema,
   headSeq: headSeqSchema,
@@ -104,7 +105,7 @@ export class RunTransitionError extends Error {
 
 function initialCheckpoint({ runId, snapshotId }: RunSession): RunCheckpoint {
   return Object.freeze({
-    schemaVersion: 1, runId, snapshotId, attempt: 1, headSeq: 0,
+    schemaVersion: CHECKPOINT_SCHEMA_VERSION, runId, snapshotId, attempt: 1, headSeq: 0,
     stage: "initialize", status: "running", confirmedGates: noGates,
   });
 }
@@ -177,7 +178,7 @@ export function nextStep(state: RunState): NextStep {
 
 export function toCheckpoint(state: RunState): RunCheckpoint {
   const { events: _events, ...checkpoint } = state;
-  return Object.freeze(checkpoint);
+  return Object.freeze({ ...checkpoint, schemaVersion: CHECKPOINT_SCHEMA_VERSION });
 }
 
 function commandEvent(state: RunState, command: RunCommand): RunEvent {
@@ -235,11 +236,15 @@ export function replayEvents(session: RunSession, events: readonly RunEvent[]): 
   }
 }
 
-export function eventIdempotencyKey(event: RunEvent): string {
+export const IDEMPOTENCY_KEY_MAX = 160;
+export const idempotencyKeySchema = z.string().regex(/^[A-Za-z0-9_:-]{1,160}$/).brand<"IdempotencyKey">();
+export type IdempotencyKey = z.infer<typeof idempotencyKeySchema>;
+
+export function eventIdempotencyKey(event: RunEvent): IdempotencyKey {
   switch (event.kind) {
-    case "started": return "start";
-    case "resumed": return `resume:${event.attempt}`;
-    case "gate_passed": return `gate:${event.attempt}:${event.gate}`;
-    case "failed": return "fail";
+    case "started": return idempotencyKeySchema.parse("start");
+    case "resumed": return idempotencyKeySchema.parse(`resume:${event.attempt}`);
+    case "gate_passed": return idempotencyKeySchema.parse(`gate:${event.attempt}:${event.gate}`);
+    case "failed": return idempotencyKeySchema.parse("fail");
   }
 }

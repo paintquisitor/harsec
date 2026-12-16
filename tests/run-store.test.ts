@@ -7,11 +7,11 @@ import { inspect } from "node:util";
 import { getTableConfig } from "drizzle-orm/sqlite-core";
 import { expect, it, vi } from "vitest";
 import {
-  applyCommand, createRunState, failureReasonSchema, gateSchema, runStageSchema, toCheckpoint,
+  applyCommand, createRunState, failureReasonSchema, gateSchema, idempotencyKeySchema, runStageSchema, toCheckpoint,
 } from "../src/core/run-state.js";
 import { StoreError, toStoreError } from "../src/database/errors.js";
 import { defaultStatePath, type AppendRequest } from "../src/database/run-repository.js";
-import { runCheckpoints, runEvents, runs } from "../src/database/schema.js";
+import { runCheckpoints, runEvents, runEvidence, runs } from "../src/database/schema.js";
 import { openFileStore, openTestStore, tamper, testDirectory } from "./helpers/store.js";
 
 const session = { runId: "test-run", snapshotId: "test-snapshot" };
@@ -29,13 +29,14 @@ function resumeRequest(): AppendRequest {
 
 it("restricts filesystem imports in application code", () => {
   const src = new URL("../src/", import.meta.url);
-  const allowed = ["database/run-repository.ts", "cli/index.ts"];
-  const offenders = readdirSync(src, { recursive: true }).filter((path) =>
+  const allowed = ["database/run-repository.ts", "cli/index.ts", "evidence/artifact-files.ts"];
+  const offenders = readdirSync(src, { recursive: true, encoding: "utf8" }).filter((path) =>
     path.endsWith(".ts") && !allowed.includes(path)
     && /\b(?:from\s*|(?:import|require)\s*(?:\(\s*)?)["'](?:node:)?fs(?:\/promises)?["']/
       .test(readFileSync(new URL(path, src), "utf8")),
   );
   expect(offenders).toEqual([]);
+  expect(readFileSync(new URL("evidence/evidence-store.ts", src), "utf8")).not.toContain("node:fs");
 });
 
 it("builds the default state path", () => {
@@ -43,6 +44,7 @@ it("builds the default state path", () => {
 });
 
 it.each([
+  ["artifact basename", (path: string) => join(dirname(path), "A".repeat(64))],
   ["relative", (path: string) => relative(process.cwd(), path)],
   ["file URI", (path: string) => "file:" + path],
   ["unnormalized", (path: string) => dirname(path) + "/./state.sqlite"],
@@ -114,7 +116,7 @@ it("rejects a junk file with a closed corruption error", () => {
 
 it.each([
   ["PRAGMA application_id = 42", "store_schema_unsupported"],
-  ["PRAGMA user_version = 2", "store_schema_unsupported"],
+  ["PRAGMA user_version = 3", "store_schema_unsupported"],
   ["CREATE TABLE extra (name TEXT) STRICT", "store_schema_mismatch"],
   ["ANALYZE", "store_schema_mismatch"],
   ["DROP TRIGGER run_events_no_update", "store_schema_mismatch"],
@@ -196,7 +198,7 @@ it("matches Drizzle columns to SQLite and enforces append-only rows and run iden
   const client = new DatabaseSync(":memory:");
   const store = openTestStore(() => client);
   try {
-    for (const table of [runs, runEvents, runCheckpoints]) {
+    for (const table of [runs, runEvents, runCheckpoints, runEvidence]) {
       const { name, columns, primaryKeys } = getTableConfig(table);
       const rows = client.prepare(`PRAGMA table_xinfo(${name})`).all();
       expect(columns.map((column) => ({
@@ -230,9 +232,11 @@ it("enforces the v1 idempotency key domain", () => {
       "INSERT INTO run_events VALUES (?, ?, 1, 'resumed', 'initialize', 'initialize', NULL, NULL, ?)",
     );
     for (const [seq, key] of ["A", "task:A_-" + "a".repeat(125), "A".repeat(160)].entries()) {
+      expect(idempotencyKeySchema.safeParse(key).success).toBe(true);
       expect(insert.run(session.runId, seq + 1, key).changes).toBe(1);
     }
     for (const key of ["", "A".repeat(161), "task:A.B", "A\0B"]) {
+      expect(idempotencyKeySchema.safeParse(key).success).toBe(false);
       expect(() => insert.run(session.runId, 4, key)).toThrow();
     }
   } finally {

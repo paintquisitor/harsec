@@ -5,6 +5,9 @@ export function memoryJournal(session: unknown): RunJournal {
   let state = createRunState(session);
   return {
     current: () => state,
-    commit: (command) => (state = applyCommand(state, command).state),
+    commit(command, evidence) {
+      if (evidence?.length) throw new Error("The memory journal does not support evidence.");
+      return (state = applyCommand(state, command).state);
+    },
   };
 }

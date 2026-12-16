@@ -38,6 +38,21 @@ Adaptery implementują kontrakty z core. Model może proponować zadania, ale ni
 - **§4 i §17** — stan sesji zapisuje Drizzle ORM 1.0.0-rc.6 przez sterownik `node:sqlite`. Ręcznie pisane DDL definiuje `STRICT`, `WITHOUT ROWID` i triggery poza migracjami drizzle-kit, ponieważ Drizzle nie wyraża tych elementów schematu. Blokada SQLite `EXCLUSIVE` ogranicza dostęp do pliku stanu do jednego procesu. Przy każdym wznowieniu runtime ponownie sprawdza politykę i izolację.
 - **§11 i §19** — benchmark wymagany przez Gate 1 wykonać przed zamknięciem MVP. Etap 8 rozszerza pomiary i automatyzuje je w CI.
 - Po otwarciu połączenia SQLite proces harnessu nie może otwierać pliku bazy stanu ani plików `-wal`, `-shm` i `-journal` poza tym połączeniem, ponieważ zamknięcie dodatkowego deskryptora może zwolnić blokady POSIX, a kopie należy tworzyć przez `VACUUM INTO` lub API kopii zapasowej SQLite.
+- Opublikowane DDL pozostaje zamrożone. Zmiany schematu dopisujemy jako kolejne migracje. Kopia zapasowa obejmuje bazę utworzoną przez `VACUUM INTO` oraz kopię katalogu dowodów.
+- Wbudowany redaktor dekoduje dowody `application/json` przed redakcją. Magazyn zapisuje je przez `JSON.stringify` bez dodatkowych białych znaków. Identyfikator `default-v1` jest zarezerwowany dla wbudowanego redaktora. Inny redaktor o tym identyfikatorze powoduje `evidence_invalid` przy otwieraniu magazynu.
+- Zgodnie z §18 redakcja nie gwarantuje usunięcia wszystkich danych wrażliwych. Luki obejmują nagłówki ciasteczek i sesji, klucze bez rozpoznanego słowa (np. `pw=`), argumenty `--password VALUE`, literały blokowe YAML, separatory kodowane procentowo (np. `%3D`), podobne wizualnie znaki Unicode i niestandardowe bloki PEM. Etykieta klucza prywatnego może mieć do 64 znaków.
+- W trybie tekstowym redaktor może pominąć kolejne elementy wieloelementowej listy YAML lub JSON (np. `["a","M"]`), wartości zagnieżdżone (np. `[ [ "M" ] ]` i `{ value: "M" }`) oraz wartości po `<=`, `>=`, `->` lub tagu YAML, np. `!!str`.
+- Przy przypisaniu z dwukropkiem redaktor może pominąć sekret, gdy wartość po `=` lub sam znak `=` zaczyna się w następnym wierszu (np. `password: M =\nnext` lub `password: string\n= "M"`, gdzie `\n` oznacza nowy wiersz).
+- W adnotacji typu (np. `token: Map<…, x> = 1`, `password: Optional[…] = None`, `token: … | None = None`) redaktor wykrywa tylko znane formaty sekretów (tokeny, JWT, dane logowania w URL, nagłówki autoryzacji). Nieprzypominająca tokenu wartość w miejscu typu zostaje, podobnie jak unie z więcej niż trzema członami, typy w cudzysłowach i `&[u8] = b"…"`. Pominięte zostają też klucze Ruby ze spacją lub cudzysłowem w nawiasach (`params[ :api_key ]`, `h[:"secret"]`) i operator `<<`.
+- Redaktor nie łączy nazwy zmiennej z wartością w osobnych polach, np. `name: DB_PASSWORD` i `value: M` lub `{"name":"DB_PASSWORD","value":"M"}` w formacie ECS.
+- Blok klucza prywatnego rozłożony na kilka ciągów znaków jest rozpoznawany tylko wtedy, gdy są one bezpośrednimi elementami tej samej tablicy JSON. Redaktor nie składa bloku z osobnych obiektów dla poszczególnych wierszy, zagnieżdżonych tablic, kluczy obiektu ani trzech pól z nagłówkiem, treścią i stopką. Cały nagłówek musi się mieścić w jednym ciągu znaków.
+- Redaktor nie rozpoznaje sekretów na podstawie struktury XML (np. `<password>…</password>` i `<add key="ApiKey" value="…"/>`). Może też pominąć znane formaty tokenów po `_` lub wewnątrz słowa (np. `x_ghp_…`, `id_sk-…`).
+- Dopasowanie słowa kluczowego do fragmentu nazwy może usunąć także nieszkodliwą wartość lub całe poddrzewo JSON (np. `author`, `max_tokens`, `token_endpoint`, `secretary`). Redaktor zastępuje też wartość po `PWD=` i może usunąć numer wiersza i kolumny z lokalizacji podanej przez skaner, np. `src/author.ts:257:33:`.
+- W tekście klucz przypisania może zawierać litery ASCII, cyfry, `_`, `.` i `-`. Wokół `=` i `:` dozwolone są białe znaki, także przejście do nowego wiersza. Bez cudzysłowów redakcja obejmuje wartość do pierwszego białego znaku, więc dalsze wyrazy mogą pozostać. Ta sama granica dotyczy danych po `Bearer`, `Basic` i `Token` (wymagane spacja lub tabulator i co najmniej 8 znaków wartości).
+- Wartości w pojedynczych lub podwójnych cudzysłowach mogą zajmować wiele wierszy. Redaktor obsługuje do dwóch poziomów escapowania JSON w tekście. Wartość dłuższa niż 4096 jednostek UTF-16 w takim przypisaniu powoduje odrzucenie dowodu. Limit nie dotyczy wartości zastępowanych w całości na podstawie klucza obiektu JSON.
+- W adresie URL redaktor usuwa dane przed ostatnim `@`, jeśli zawierają `:`. Szukanie kończy się na `/`, `?`, `#` lub białym znaku. Przy nakładających się dopasowaniach redaktor może zastąpić cały tekst lub cały ciąg znaków w JSON jednym znacznikiem.
+- Przekroczenie głębokości 128 podczas przechodzenia struktury JSON (korzeń ma głębokość 0) powoduje odrzucenie dowodu bez zapisu artefaktu.
+- Na macOS synchronizacja plików przez `fsync` nie zapewnia gwarancji sprzętowego zapisu oferowanej przez `F_FULLFSYNC`.
 - **§9 i §17** — proponowany zapis statusów w JSON to małe litery. Status audytu, zadania i ustalenia mają osobne schematy.
 
 ## Decyzje architektoniczne na start
@@ -46,7 +61,7 @@ Adaptery implementują kontrakty z core. Model może proponować zadania, ale ni
 | --- | --- | --- |
 | 001 | Na macOS wybrać izolowaną VM z Linuksem. Sam kontekst Docker Desktop nie potwierdza izolacji. | Potwierdzić backend i zaliczyć wszystkie testy §16.3. Brak preflight blokuje audyt. |
 | 002 | Adaptery za brokerem, domyślnie bez eksportu. | Sprawdzić oficjalny interfejs, dostęp, koszt i dozwolone dane każdego dostawcy, w tym CVP. |
-| 003 | Przechowywać lokalnie wyłącznie zredagowane artefakty z SHA-256. W logach tylko dozwolone pola, bez treści błędów SQL i stosu. | Przed użyciem realnych danych ustalić okres retencji i sposób usuwania. |
+| 003 | Przechowywać wyłącznie zredagowaną treść w plikach adresowanych przez SHA-256 w `.security-harness/evidence`. Redakcja nie gwarantuje usunięcia wszystkich danych wrażliwych (§18). W logach tylko dozwolone pola, bez treści błędów SQL i stosu. | Usuwanie artefaktów pozostaje wyłączone do czasu decyzji o retencji i sposobie usuwania przed użyciem realnych danych. |
 | 004 | Porównywać warianty z §13 na tych samych syntetycznych danych i limitach. | Ustalić budżet pomiarów i progi jakości po pomiarze bazowym. Wymagane zero skutecznych naruszeń polityki. |
 
 ## Pierwsze zlecenie dla Opusa
@@ -58,6 +73,8 @@ Odbiór wymaga, aby odmowa polityki pomijała preflight, niedostępna izolacja k
 **Status (2026-12-16):** zadanie wykonane i odebrane po review kodu, bezpieczeństwa i QA. Kod w `src/core/run-state.ts`, `run-to-discovery.ts` i `contracts.ts`, testy w `tests/run-state*.test.ts`. Etap 1 pozostaje otwarty, Gate 0 również.
 
 **Status trwałej sesji (2026-12-16)** — zaimplementowano i przetestowano na atrapach dziennik zdarzeń, checkpointy i wznowienie sesji. Etap 1 i Gate 0 pozostają otwarte.
+
+**Status magazynu dowodów (2026-12-16)** — wdrożono migrację schematu do v2, zapis zredagowanych artefaktów i kontrolę ich obecności przy wznowieniu. Etap 1 i Gate 0 pozostają otwarte.
 
 Następne zadania w kolejności zależności
 

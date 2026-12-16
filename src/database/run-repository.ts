@@ -8,12 +8,14 @@ import { isDeepStrictEqual } from "node:util";
 import { and, asc, eq, isNotNull, isNull } from "drizzle-orm";
 import { drizzle, type NodeSQLiteDatabase } from "drizzle-orm/node-sqlite";
 import { z } from "zod";
+import { EVIDENCE_LIMITS, encodeRedactionRules, evidenceRefSchema, type EvidenceRef } from "../core/evidence.js";
 import {
-  attemptSchema, eventIdempotencyKey, headSeqSchema, runCheckpointSchema, runEventSchema, runSessionSchema, sessionIdSchema,
+  attemptSchema, CHECKPOINT_SCHEMA_VERSION, eventIdempotencyKey, headSeqSchema, idempotencyKeySchema,
+  runCheckpointSchema, runEventSchema, runSessionSchema, sessionIdSchema,
   type RunCheckpoint, type RunEvent, type RunSession,
 } from "../core/run-state.js";
 import { StoreError, toStoreError } from "./errors.js";
-import { APPLICATION_ID, runCheckpoints, runEvents, runs, SCHEMA_V1, SCHEMA_VERSION } from "./schema.js";
+import { APPLICATION_ID, MIGRATIONS, runCheckpoints, runEvents, runEvidence, runs, SCHEMA_VERSION } from "./schema.js";
 
 export type StoreLocation = { readonly kind: "memory" } | { readonly kind: "file"; readonly path: string };
 
@@ -30,6 +32,7 @@ export interface StoredRun {
   readonly leased: boolean;
   readonly events: readonly RunEvent[];
   readonly checkpoints: readonly RunCheckpoint[];
+  readonly evidence: readonly EvidenceRef[];
 }
 
 export interface AppendRequest {
@@ -38,6 +41,7 @@ export interface AppendRequest {
   readonly expectedHeadSeq: number;
   readonly event: RunEvent;
   readonly checkpoint: RunCheckpoint;
+  readonly evidence?: readonly EvidenceRef[];
 }
 
 export interface RunRepository {
@@ -75,8 +79,9 @@ function isPrivateFile(file: BigIntStats, uid: bigint): boolean {
 
 function prepareFile(path: string): { directory: BigIntStats; file: BigIntStats } {
   try {
+    const name = basename(path);
     if (!isAbsolute(path) || normalize(path) !== path || path.includes("\0")
-      || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(basename(path))) throw new StoreError("store_path_rejected");
+      || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name) || /^[0-9a-f]{64}$/i.test(name)) throw new StoreError("store_path_rejected");
     const parent = dirname(path);
     const processUid = process.getuid?.();
     if (processUid === undefined) throw new StoreError("store_path_rejected");
@@ -115,36 +120,59 @@ function verifyFile(path: string, prepared: ReturnType<typeof prepareFile>): voi
   }
 }
 
-const expectedSchema = [
-  ...SCHEMA_V1.map((sql) => {
-    const match = /^CREATE (TABLE|TRIGGER) (\w+)/.exec(sql);
-    const type = match?.[1]?.toLowerCase();
-    const name = match?.[2];
-    const table = type === "table" ? name : / ON (\w+)/.exec(sql)?.[1];
-    if (!type || !name || !table) throw new StoreError("store_schema_mismatch");
-    return { type, name, tbl_name: table, sql };
-  }),
-  { type: "index", name: "sqlite_autoindex_run_events_2", tbl_name: "run_events", sql: null },
-  { type: "index", name: "sqlite_autoindex_runs_1", tbl_name: "runs", sql: null },
-].sort((first, second) => {
-  if (first.name === second.name) return 0;
-  return first.name < second.name ? -1 : 1;
-});
+function readSchema(client: DatabaseSync) {
+  return client.prepare("SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY name")
+    .all().map((row) => ({ ...row }));
+}
 
-function initializeSchema(client: DatabaseSync): void {
-  const results = client.prepare("PRAGMA quick_check").all();
-  if (results.length !== 1 || results[0]?.quick_check !== "ok") throw new StoreError("store_corrupt");
+const expectedSchemas = new Map<number, ReturnType<typeof readSchema>>();
+
+function expectedSchema(version: number) {
+  const cached = expectedSchemas.get(version);
+  if (cached) return cached;
+  const reference = new DatabaseSync(":memory:");
+  try {
+    for (const migration of MIGRATIONS.slice(0, version)) {
+      for (const ddl of migration) reference.exec(ddl);
+    }
+    const schema = readSchema(reference);
+    expectedSchemas.set(version, schema);
+    return schema;
+  } finally {
+    reference.close();
+  }
+}
+
+function supportedVersion(client: DatabaseSync): number {
   const applicationId = client.prepare("PRAGMA application_id").get()?.application_id;
   const version = client.prepare("PRAGMA user_version").get()?.user_version;
-  const actual = client.prepare(
-    "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY name",
-  ).all();
-  if (applicationId === 0 && version === 0 && actual.length === 0) {
-    for (const ddl of SCHEMA_V1) client.exec(ddl);
-    client.exec(`PRAGMA application_id = ${APPLICATION_ID}; PRAGMA user_version = ${SCHEMA_VERSION}`);
-  } else {
-    if (applicationId !== APPLICATION_ID || version !== SCHEMA_VERSION) throw new StoreError("store_schema_unsupported");
-    if (!isDeepStrictEqual(actual.map((row) => ({ ...row })), expectedSchema)) throw new StoreError("store_schema_mismatch");
+  if (applicationId === 0 && version === 0 && readSchema(client).length === 0) return 0;
+  if (applicationId !== APPLICATION_ID || typeof version !== "number" || !Number.isInteger(version)
+    || version < 1 || version > SCHEMA_VERSION) throw new StoreError("store_schema_unsupported");
+  return version;
+}
+
+function checkIntegrity(client: DatabaseSync, pragma: "quick_check" | "integrity_check"): void {
+  const results = client.prepare(`PRAGMA ${pragma}`).all();
+  if (results.length !== 1 || results[0]?.[pragma] !== "ok") throw new StoreError("store_corrupt");
+}
+
+function initializeSchema(client: DatabaseSync): void {
+  checkIntegrity(client, "quick_check");
+  const from = supportedVersion(client);
+  const actual = readSchema(client);
+  if (from && !isDeepStrictEqual(actual, expectedSchema(from))) throw new StoreError("store_schema_mismatch");
+  if (from === SCHEMA_VERSION) return;
+
+  checkIntegrity(client, "integrity_check");
+  for (const migration of MIGRATIONS.slice(from)) {
+    for (const ddl of migration) client.exec(ddl);
+  }
+  if (from === 0) client.exec(`PRAGMA application_id = ${APPLICATION_ID}`);
+  client.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  if (client.prepare("PRAGMA foreign_key_check").get()) throw new StoreError("store_corrupt");
+  if (!isDeepStrictEqual(readSchema(client), expectedSchema(SCHEMA_VERSION))) {
+    throw new StoreError("store_schema_mismatch");
   }
 }
 
@@ -153,7 +181,10 @@ function decodeEvent(row: typeof runEvents.$inferSelect): RunEvent {
   const parsed = runEventSchema.safeParse({
     seq, attempt, kind, from, to, ...(gate !== null && { gate }), ...(reason !== null && { reason }),
   });
-  if (!parsed.success || eventIdempotencyKey(parsed.data) !== row.idempotencyKey) throw new StoreError("row_invalid");
+  const key = idempotencyKeySchema.safeParse(row.idempotencyKey);
+  if (!parsed.success || !key.success || eventIdempotencyKey(parsed.data) !== key.data) {
+    throw new StoreError("row_invalid");
+  }
   return parsed.data;
 }
 
@@ -163,12 +194,31 @@ function decodeCheckpoint(row: typeof runCheckpoints.$inferSelect): RunCheckpoin
   const { runId, seq, snapshotId, attempt, stage, status, failureGate, failureReason } = row;
   const { policyConfirmed, isolationConfirmed } = row;
   const parsed = runCheckpointSchema.safeParse({
-    schemaVersion: SCHEMA_VERSION, runId, snapshotId, attempt, headSeq: seq, stage, status,
+    // The checkpoint format keeps its own version across database migrations.
+    schemaVersion: CHECKPOINT_SCHEMA_VERSION, runId, snapshotId, attempt, headSeq: seq, stage, status,
     confirmedGates: [...(policyConfirmed === 1 ? ["policy"] : []), ...(isolationConfirmed === 1 ? ["isolation"] : [])],
     ...(failureGate !== null || failureReason !== null ? { failure: { stage, gate: failureGate, reason: failureReason } } : {}),
   });
   if (!parsed.success || !flagSchema.safeParse(policyConfirmed).success || !flagSchema.safeParse(isolationConfirmed).success
     || (status === "failed") !== (parsed.data.failure !== undefined)) throw new StoreError("row_invalid");
+  return parsed.data;
+}
+
+function decodeEvidence(row: typeof runEvidence.$inferSelect): EvidenceRef {
+  const { toolName, toolVersion, redactor, redactions, ...fields } = row;
+  if (typeof redactions !== "string" || redactions.length > 1024) throw new StoreError("row_invalid");
+  let rules: unknown;
+  try {
+    rules = JSON.parse(redactions);
+  } catch {
+    throw new StoreError("row_invalid");
+  }
+  const parsed = evidenceRefSchema.safeParse({
+    ...fields, tool: { name: toolName, version: toolVersion }, redaction: { redactor, rules },
+  });
+  if (!parsed.success || encodeRedactionRules(parsed.data.redaction.rules) !== redactions) {
+    throw new StoreError("row_invalid");
+  }
   return parsed.data;
 }
 
@@ -178,13 +228,20 @@ const appendSchema = z.strictObject({
   expectedHeadSeq: headSeqSchema,
   event: runEventSchema,
   checkpoint: runCheckpointSchema,
+  evidence: z.array(evidenceRefSchema).max(EVIDENCE_LIMITS.maxRefsPerEvent).default([]),
 });
 
-function validateAppend(input: AppendRequest, resume: boolean): AppendRequest {
+function validateAppend(input: AppendRequest, resume: boolean): z.infer<typeof appendSchema> {
+  if (input?.evidence && input.evidence.length > EVIDENCE_LIMITS.maxRefsPerEvent) {
+    throw new StoreError("store_constraint");
+  }
   const request = appendSchema.safeParse(input);
   if (!request.success) throw new StoreError("store_constraint");
-  const { runId, event, checkpoint } = request.data;
+  const { runId, event, checkpoint, evidence } = request.data;
   if ((event.kind === "resumed") !== resume || checkpoint.runId !== runId
+    || (resume && evidence.length > 0)
+    || evidence.some((ref, index) => ref.runId !== runId || ref.snapshotId !== checkpoint.snapshotId
+      || ref.seq !== event.seq || ref.ordinal !== index)
     || checkpoint.headSeq !== event.seq || checkpoint.attempt !== event.attempt
     || checkpoint.failure && checkpoint.failure.stage !== checkpoint.stage
     || new Set(checkpoint.confirmedGates).size !== checkpoint.confirmedGates.length
@@ -194,7 +251,7 @@ function validateAppend(input: AppendRequest, resume: boolean): AppendRequest {
 
 type WriteTransaction = Parameters<Parameters<NodeSQLiteDatabase["transaction"]>[0]>[0];
 
-function insertStep(tx: WriteTransaction, { runId, event, checkpoint }: AppendRequest): void {
+function insertStep(tx: WriteTransaction, { runId, event, checkpoint, evidence }: z.infer<typeof appendSchema>): void {
   const { seq, attempt, kind, from, to } = event;
   const insertedEvent = tx.insert(runEvents).values({
     runId, seq, attempt, kind, from, to, idempotencyKey: eventIdempotencyKey(event),
@@ -210,6 +267,13 @@ function insertStep(tx: WriteTransaction, { runId, event, checkpoint }: AppendRe
     failureReason: checkpoint.failure?.reason ?? null,
   }).run();
   if (Number(insertedCheckpoint.changes) !== 1) throw new StoreError("store_io");
+  if (evidence.length) {
+    const rows = evidence.map(({ tool, redaction, ...fields }) => ({
+      ...fields, toolName: tool.name, toolVersion: tool.version,
+      redactor: redaction.redactor, redactions: encodeRedactionRules(redaction.rules),
+    }));
+    if (Number(tx.insert(runEvidence).values(rows).run().changes) !== rows.length) throw new StoreError("store_io");
+  }
 }
 
 function createRepository(client: DatabaseSync, file: boolean): RunRepository {
@@ -243,6 +307,7 @@ function createRepository(client: DatabaseSync, file: boolean): RunRepository {
     });
   }
 
+  supportedVersion(client);
   client.exec("PRAGMA locking_mode = EXCLUSIVE");
   if (file && client.prepare("PRAGMA journal_mode = WAL").get()?.journal_mode !== "wal") {
     throw new StoreError("store_unavailable");
@@ -279,7 +344,10 @@ function createRepository(client: DatabaseSync, file: boolean): RunRepository {
         const events = db.select().from(runEvents).where(eq(runEvents.runId, runId)).orderBy(asc(runEvents.seq)).all();
         const checkpoints = db.select().from(runCheckpoints).where(eq(runCheckpoints.runId, runId))
           .orderBy(asc(runCheckpoints.seq)).all();
+        const evidence = db.select().from(runEvidence).where(eq(runEvidence.runId, runId))
+          .orderBy(asc(runEvidence.seq), asc(runEvidence.ordinal)).all();
         return Object.freeze({
+          evidence: Object.freeze(evidence.map(decodeEvidence)),
           session: Object.freeze({ runId: storedId, snapshotId }), attempt, headSeq, leased: leaseToken !== null,
           events: Object.freeze(events.map(decodeEvent)), checkpoints: Object.freeze(checkpoints.map(decodeCheckpoint)),
         });
@@ -309,7 +377,13 @@ function createRepository(client: DatabaseSync, file: boolean): RunRepository {
         const row = tx.select().from(runEvents).innerJoin(runs, eq(runs.runId, runEvents.runId))
           .where(and(eq(runEvents.runId, runId), eq(runs.snapshotId, checkpointSnapshotId),
             eq(runEvents.idempotencyKey, eventIdempotencyKey(event)))).get();
-        if (row) return isDeepStrictEqual(event, decodeEvent(row.run_events)) ? "already_committed" : "idempotency_conflict";
+        if (row) {
+          const refs = tx.select().from(runEvidence)
+            .where(and(eq(runEvidence.runId, runId), eq(runEvidence.seq, row.run_events.seq)))
+            .orderBy(asc(runEvidence.ordinal)).all().map(decodeEvidence);
+          return isDeepStrictEqual(event, decodeEvent(row.run_events)) && isDeepStrictEqual(request.evidence, refs)
+            ? "already_committed" : "idempotency_conflict";
+        }
         if (event.seq !== expectedHeadSeq + 1) return "lease_lost";
         const result = tx.update(runs).set({ headSeq: event.seq }).where(and(
           eq(runs.runId, runId), eq(runs.headSeq, expectedHeadSeq), eq(runs.attempt, event.attempt),
@@ -347,6 +421,17 @@ export function openRunRepository({ location, connect = (path, options) => new D
 
   let client: DatabaseSync | undefined;
   try {
+    if (prepared) {
+      // Even closing a read-write WAL connection can checkpoint an unsupported file.
+      const readOnly = new DatabaseSync(path, { readOnly: true, timeout: 0 });
+      try {
+        if (readOnly.location() !== path) throw new StoreError("store_path_rejected");
+        verifyFile(path, prepared);
+        supportedVersion(readOnly);
+      } finally {
+        readOnly.close();
+      }
+    }
     client = connect(path, { timeout: 0, enableForeignKeyConstraints: true });
     if (prepared) {
       if (client.location() !== path) throw new StoreError("store_path_rejected");
