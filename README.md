@@ -53,6 +53,8 @@ Przeczytaj V2, szczególnie §15–19. Zacznij od jednego zadania etapu 1. Zaimp
 
 Odbiór wymaga, aby odmowa polityki pomijała preflight, niedostępna izolacja kończyła przebieg jako FAILED, a udany preflight dopuszczał dokładnie jedno przejście do DISCOVERY. Sprawdź również odrzucenie próby pominięcia etapu. Uruchom `npm run check` i podaj wynik. Nie oznaczaj całego etapu jako ukończonego.
 
+**Status (2026-12-16):** zadanie wykonane i odebrane po review kodu, bezpieczeństwa i QA. Kod w `src/core/run-state.ts`, `run-to-discovery.ts` i `contracts.ts`, testy w `tests/run-state*.test.ts`. Etap 1 pozostaje otwarty, Gate 0 również.
+
 Następne zadania w kolejności zależności
 
 1. Trwała sesja i dowody. Zapisz zdarzenie i checkpoint w jednej transakcji. Po restarcie nie powtarzaj zatwierdzonego zadania. Zmiana snapshotu wymaga nowego audytu.
