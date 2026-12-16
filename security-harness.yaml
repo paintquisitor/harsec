@@ -1,0 +1,19 @@
+profile: mock
+execution:
+  max_parallel_agents: 2
+  max_retries: 2
+  max_iterations: 3
+  max_budget_usd: 0
+  timeout_seconds: 1800
+security:
+  authorized_targets_only: true
+  read_only_source: true
+  network_access: deny_by_default
+  sandbox_required: true
+  ephemeral_per_task: true
+  external_model_data_policy: deny
+  allow_unsandboxed_fallback: false
+  redact_secrets: true
+  allow_production_testing: false
+  allow_destructive_actions: false
+  auto_apply_fixes: false
