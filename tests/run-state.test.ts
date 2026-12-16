@@ -1,3 +1,4 @@
+import { idleDeadline } from "./helpers/timer.js";
 import { expect, it, vi } from "vitest";
 import type { PolicyDecision, PolicyGate, PreflightResult, SandboxPreflight } from "../src/core/contracts.js";
 import {
@@ -148,9 +149,9 @@ it("wchodzi do discovery dokładnie raz i utrzymuje status running", async () =>
       { seq: 3, attempt: 1, kind: "gate_passed", gate: "isolation", from: "sandbox_preflight", to: "discovery" },
     ],
   });
-  expect(mocks.policy.evaluate).toHaveBeenCalledExactlyOnceWith({ ...session, operation: "static_audit" });
-  expect(mocks.preflight.check).toHaveBeenCalledExactlyOnceWith({ runId: session.runId, profile: "static" });
-  const proof = await evaluateIsolationGate(adapters().preflight, state);
+  expect(mocks.policy.evaluate).toHaveBeenCalledExactlyOnceWith({ ...session, operation: "static_audit" }, expect.any(AbortSignal));
+  expect(mocks.preflight.check).toHaveBeenCalledExactlyOnceWith({ runId: session.runId, profile: "static" }, expect.any(AbortSignal));
+  const proof = await evaluateIsolationGate(adapters().preflight, state, idleDeadline);
   if (!proof.passed) throw new Error("Expected isolation proof");
   expectRefused(state, { kind: "pass_gate", proof: proof.proof });
   expectRefused(state, { kind: "fail_gate", gate: "isolation", reason: "preflight_error" });
@@ -165,8 +166,8 @@ function expectRefused(state: ReturnType<typeof createRunState>, command: RunCom
 it("odrzuca pomijanie, ponowne wejście i cofanie etapów bez zmiany stanu", async () => {
   const initial = createRunState(session);
   const mocks = adapters();
-  const isolation = await evaluateIsolationGate(mocks.preflight, initial);
-  const policy = await evaluatePolicyGate(mocks.policy, initial);
+  const isolation = await evaluateIsolationGate(mocks.preflight, initial, idleDeadline);
+  const policy = await evaluatePolicyGate(mocks.policy, initial, idleDeadline);
   if (!isolation.passed || !policy.passed) throw new Error("Expected gate proofs");
   expectRefused(initial, { kind: "pass_gate", proof: isolation.proof });
   expectRefused(initial, { kind: "pass_gate", proof: policy.proof });
@@ -181,7 +182,7 @@ it("odrzuca dalsze przejścia po niepowodzeniu", async () => {
   const journal = memoryJournal(session);
   journal.commit({ kind: "start" });
   const failed = journal.commit({ kind: "fail_gate", gate: "policy", reason: "policy_denied" });
-  const proof = await evaluatePolicyGate(adapters().policy, failed);
+  const proof = await evaluatePolicyGate(adapters().policy, failed, idleDeadline);
   if (!proof.passed) throw new Error("Expected policy proof");
   expectRefused(failed, { kind: "start" });
   expectRefused(failed, { kind: "resume" });
@@ -218,7 +219,7 @@ it.each<{ stage: RunStage; reason: FailureReason }>([
   const journal = memoryJournal(session);
   if (stage !== "initialize") journal.commit({ kind: "start" });
   if (stage === "sandbox_preflight") {
-    const policy = await evaluatePolicyGate(adapters().policy, journal.current());
+    const policy = await evaluatePolicyGate(adapters().policy, journal.current(), idleDeadline);
     if (!policy.passed) throw new Error("Expected policy proof");
     journal.commit({ kind: "pass_gate", proof: policy.proof });
   }

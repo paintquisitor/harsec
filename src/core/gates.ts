@@ -1,38 +1,25 @@
-import { types } from "node:util";
 import type { z } from "zod";
 import { policyDecisionSchema, preflightResultSchema, type PolicyGate, type SandboxPreflight } from "./contracts.js";
 import type { FailureReason, Gate } from "./run-state.js";
+import { copyDataObject } from "./copy-data-object.js";
+import { callWithDeadline, type Timer } from "./deadline.js";
 
-function readAdapterObject(response: unknown): Record<string, unknown> | undefined {
-  if (types.isProxy(response)) return;
-  if (typeof response !== "object" || response === null) return;
-  const prototype = Object.getPrototypeOf(response);
-  if (prototype !== Object.prototype && prototype !== null) return;
-
-  // Schemat sprawdza również dodatkowe pola niewidoczne dla Object.keys.
-  const data: Record<string, unknown> = Object.create(null);
-  for (const key of Reflect.ownKeys(response)) {
-    const property = Object.getOwnPropertyDescriptor(response, key);
-    if (typeof key !== "string" || !property || !Object.hasOwn(property, "value")) return;
-    data[key] = property.value;
-  }
-  return data;
+export interface AdapterDeadline {
+  readonly timer: Timer;
+  readonly timeoutMs: number;
 }
 
 async function checkAdapter<T>(
-  call: () => Promise<unknown>,
+  deadline: AdapterDeadline,
+  call: (signal: AbortSignal) => Promise<unknown>,
   schema: z.ZodType<T>,
   errorReason: "policy_error" | "preflight_error",
 ) {
-  let response: unknown;
-  try {
-    response = await call();
-  } catch {
-    return { reason: errorReason } as const;
-  }
+  const response = await callWithDeadline(deadline.timer, deadline.timeoutMs, call);
+  if (!response.ok) return { reason: errorReason } as const;
 
   try {
-    const parsed = schema.safeParse(readAdapterObject(response));
+    const parsed = schema.safeParse(copyDataObject(response.value));
     if (parsed.success) return { result: parsed.data };
   } catch {
     // Odczyt nieufnego obiektu może zgłosić wyjątek.
@@ -70,10 +57,11 @@ export function readGateProof(value: unknown): Binding | undefined {
   if (typeof value === "object" && value !== null) return getBinding(value);
 }
 
-export async function evaluatePolicyGate(policy: PolicyGate, context: GateContext): Promise<GateOutcome> {
+export async function evaluatePolicyGate(policy: PolicyGate, context: GateContext, deadline: AdapterDeadline): Promise<GateOutcome> {
   const { runId, snapshotId, attempt } = context;
   const check = await checkAdapter(
-    () => policy.evaluate({ runId, snapshotId, operation: "static_audit" }),
+    deadline,
+    (signal) => policy.evaluate({ runId, snapshotId, operation: "static_audit" }, signal),
     policyDecisionSchema,
     "policy_error",
   );
@@ -82,10 +70,11 @@ export async function evaluatePolicyGate(policy: PolicyGate, context: GateContex
   return { passed: true, gate: "policy", proof: mint("policy", { runId, snapshotId, attempt }) };
 }
 
-export async function evaluateIsolationGate(preflight: SandboxPreflight, context: GateContext): Promise<GateOutcome> {
+export async function evaluateIsolationGate(preflight: SandboxPreflight, context: GateContext, deadline: AdapterDeadline): Promise<GateOutcome> {
   const { runId, snapshotId, attempt } = context;
   const check = await checkAdapter(
-    () => preflight.check({ runId, profile: "static" }),
+    deadline,
+    (signal) => preflight.check({ runId, profile: "static" }, signal),
     preflightResultSchema,
     "preflight_error",
   );

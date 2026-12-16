@@ -1,3 +1,5 @@
+import { testGrant } from "./helpers/grant.js";
+import { idleDeadline } from "./helpers/timer.js";
 import { chmodSync, statSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { inspect } from "node:util";
@@ -78,7 +80,7 @@ function expectClosedError(error: unknown, code: string) {
 
 it("Q1 rolls back an event when its checkpoint fails after a committed start", async () => {
   const { connection, repository, manager } = open(fixture().path);
-  const run = manager.startRun(session);
+  const run = manager.startRun(session, testGrant());
   run.commit({ kind: "start" });
   const state = run.current();
   const persisted = repository.loadRun(session.runId);
@@ -89,7 +91,7 @@ it("Q1 rolls back an event when its checkpoint fails after a committed start", a
     BEGIN SELECT RAISE(FAIL, '${marker}'); END
   `);
 
-  await expect(driveToDiscovery(run, adapters())).rejects.toMatchObject({ code: "store_constraint" });
+  await expect(driveToDiscovery(run, adapters(), idleDeadline.timer)).rejects.toMatchObject({ code: "store_constraint" });
   expect(rowCounts(connection)).toEqual(counts);
   expect(repository.loadRun(session.runId)).toEqual(persisted);
   expect(run.current()).toBe(state);
@@ -98,7 +100,7 @@ it("Q1 rolls back an event when its checkpoint fails after a committed start", a
 it("Q2 keeps the stored event prefix and Q3 rechecks both gates once per restart", async () => {
   const { path } = fixture();
   let store = open(path);
-  const initial = await driveToDiscovery(store.manager.startRun(session), adapters());
+  const initial = await driveToDiscovery(store.manager.startRun(session, testGrant()), adapters(), idleDeadline.timer);
   const readEvents = () => store.connection.prepare(`
     SELECT seq, attempt, kind, from_stage, to_stage, idempotency_key FROM run_events ORDER BY seq
   `).all();
@@ -108,7 +110,7 @@ it("Q2 keeps the stored event prefix and Q3 rechecks both gates once per restart
   for (const attempt of [2, 3]) {
     store.repository.close();
     store = open(path);
-    const run = store.manager.resumeRun(session);
+    const run = store.manager.resumeRun(session, testGrant());
     const mocks = adapters();
     mocks.policy.evaluate.mockImplementation(async () => {
       expect(run.current().attempt).toBe(attempt);
@@ -118,7 +120,7 @@ it("Q2 keeps the stored event prefix and Q3 rechecks both gates once per restart
       expect(run.current().attempt).toBe(attempt);
       return { isolation: "verified" };
     });
-    const state = await driveToDiscovery(run, mocks);
+    const state = await driveToDiscovery(run, mocks, idleDeadline.timer);
     expect(mocks.policy.evaluate).toHaveBeenCalledTimes(1);
     expect(mocks.preflight.check).toHaveBeenCalledTimes(1);
     expect(state).toMatchObject({ attempt, stage: "discovery", status: "running" });
@@ -136,13 +138,13 @@ it("Q2 keeps the stored event prefix and Q3 rechecks both gates once per restart
 it("Q3 fails a resumed run on a live policy denial before preflight", async () => {
   const { path } = fixture();
   const original = open(path);
-  const run = original.manager.startRun(session);
+  const run = original.manager.startRun(session, testGrant());
   run.commit({ kind: "start" });
   original.repository.close();
 
   const { manager } = open(path);
   const mocks = adapters("deny");
-  const failed = await driveToDiscovery(manager.resumeRun(session), mocks);
+  const failed = await driveToDiscovery(manager.resumeRun(session, testGrant()), mocks, idleDeadline.timer);
   expect(failed).toMatchObject({ attempt: 2, status: "failed", failure: { reason: "policy_denied" } });
   expect(failed.events.at(-1)).toMatchObject({ attempt: 2, kind: "failed", gate: "policy" });
   expect(mocks.policy.evaluate).toHaveBeenCalledTimes(1);
@@ -152,13 +154,13 @@ it("Q3 fails a resumed run on a live policy denial before preflight", async () =
 it("Q4 rejects a different snapshot without changing physical row counts", async () => {
   const { path } = fixture();
   const original = open(path);
-  await driveToDiscovery(original.manager.startRun(session), adapters());
+  await driveToDiscovery(original.manager.startRun(session, testGrant()), adapters(), idleDeadline.timer);
   original.repository.close();
 
   const { connection, manager, repository } = open(path);
   const counts = rowCounts(connection);
   const persisted = repository.loadRun(session.runId);
-  expect(() => manager.resumeRun({ ...session, snapshotId: "other-snapshot" }))
+  expect(() => manager.resumeRun({ ...session, snapshotId: "other-snapshot" }, testGrant()))
     .toThrow(expect.objectContaining({ code: "snapshot_mismatch" }));
   expect(rowCounts(connection)).toEqual(counts);
   expect(repository.loadRun(session.runId)).toEqual(persisted);
@@ -169,14 +171,14 @@ it("Q5 refuses to resume a run failed by preflight without calling either adapte
   const original = open(path);
   const mocks = adapters();
   mocks.preflight.check.mockResolvedValue({ isolation: "unavailable" });
-  const failed = await driveToDiscovery(original.manager.startRun(session), mocks);
+  const failed = await driveToDiscovery(original.manager.startRun(session, testGrant()), mocks, idleDeadline.timer);
   expect(failed.status).toBe("failed");
   original.repository.close();
 
   const { manager } = open(path);
   const retry = adapters();
   async function resume() {
-    return driveToDiscovery(manager.resumeRun(session), retry);
+    return driveToDiscovery(manager.resumeRun(session, testGrant()), retry, idleDeadline.timer);
   }
   await expect(resume()).rejects.toMatchObject({ code: "run_terminal" });
   expect(retry.policy.evaluate).not.toHaveBeenCalled();
@@ -185,19 +187,19 @@ it("Q5 refuses to resume a run failed by preflight without calling either adapte
 
 it("Q6 denies a second manager a resume while the first holds the lease", () => {
   const { repository, manager } = open(fixture().path);
-  manager.startRun(session).release();
-  const first = manager.resumeRun(session);
+  manager.startRun(session, testGrant()).release();
+  const first = manager.resumeRun(session, testGrant());
   const otherManager = createSessionManager({ repository });
-  expect(() => otherManager.resumeRun(session)).toThrow(expect.objectContaining({ code: "run_locked" }));
+  expect(() => otherManager.resumeRun(session, testGrant())).toThrow(expect.objectContaining({ code: "run_locked" }));
   first.release();
-  expect(otherManager.resumeRun(session).current().attempt).toBe(first.current().attempt + 1);
+  expect(otherManager.resumeRun(session, testGrant()).current().attempt).toBe(first.current().attempt + 1);
 });
 
 it("Q6 denies a second repository while a resumed handle is live", () => {
   const { path } = fixture();
   const { manager } = open(path);
-  manager.startRun(session).release();
-  const first = manager.resumeRun(session);
+  manager.startRun(session, testGrant()).release();
+  const first = manager.resumeRun(session, testGrant());
   expect(() => open(path)).toThrow(expect.objectContaining({ code: "store_locked" }));
   expect(first.commit({ kind: "start" }).stage).toBe("policy_check");
 });
@@ -212,7 +214,7 @@ it.each([
 ] as const)("Q7 rejects a single changed %s on resume", async (_label, trigger, update) => {
   const { path } = fixture();
   const original = open(path);
-  await driveToDiscovery(original.manager.startRun(session), adapters());
+  await driveToDiscovery(original.manager.startRun(session, testGrant()), adapters(), idleDeadline.timer);
   original.repository.close();
 
   const raw = new DatabaseSync(path);
@@ -229,12 +231,12 @@ it.each([
   }
 
   const { manager } = open(path);
-  expect(() => manager.resumeRun(session)).toThrow(expect.objectContaining({ code: "history_invalid" }));
+  expect(() => manager.resumeRun(session, testGrant())).toThrow(expect.objectContaining({ code: "history_invalid" }));
 });
 
 it("Q8 exposes only the closed code for a store failure while recording a policy denial", async () => {
   const { connection, manager } = open(fixture().path);
-  const run = manager.startRun(session);
+  const run = manager.startRun(session, testGrant());
   run.commit({ kind: "start" });
   connection.exec(`
     CREATE TEMP TRIGGER qa_deny_write BEFORE INSERT ON main.run_events
@@ -242,20 +244,20 @@ it("Q8 exposes only the closed code for a store failure while recording a policy
   `);
 
   const mocks = adapters("deny");
-  const error = await driveToDiscovery(run, mocks).catch((failure: unknown) => failure);
+  const error = await driveToDiscovery(run, mocks, idleDeadline.timer).catch((failure: unknown) => failure);
   expect(mocks.policy.evaluate).toHaveBeenCalledTimes(1);
   expectClosedError(error, "store_constraint");
 });
 
 it("Q8 exposes only the closed code for a terminal session failure after an adapter denial", async () => {
   const { manager } = open(fixture().path);
-  const run = manager.startRun(session);
-  await driveToDiscovery(run, adapters("deny"));
+  const run = manager.startRun(session, testGrant());
+  await driveToDiscovery(run, adapters("deny"), idleDeadline.timer);
   run.release();
 
   let error: unknown;
   try {
-    manager.resumeRun(session);
+    manager.resumeRun(session, testGrant());
   } catch (failure) {
     error = failure;
   }
@@ -265,7 +267,7 @@ it("Q8 exposes only the closed code for a terminal session failure after an adap
 it("Q9 keeps the database and live WAL at mode 0600 after journal writes", async () => {
   const { path } = fixture();
   const { manager } = open(path);
-  await driveToDiscovery(manager.startRun(session), adapters());
+  await driveToDiscovery(manager.startRun(session, testGrant()), adapters(), idleDeadline.timer);
   expect(statSync(path).mode & 0o777).toBe(0o600);
   expect(statSync(path + "-wal").mode & 0o777).toBe(0o600);
 });
@@ -283,12 +285,12 @@ it("Q10 produces identical inspected JSON across fresh databases after allow the
   async function inspectAfterRestart() {
     const { path } = fixture();
     const original = open(path);
-    await driveToDiscovery(original.manager.startRun(session), adapters());
+    await driveToDiscovery(original.manager.startRun(session, testGrant()), adapters(), idleDeadline.timer);
     const before = JSON.stringify(original.manager.inspectRun(session.runId));
     original.repository.close();
 
     const restarted = open(path);
-    const failed = await driveToDiscovery(restarted.manager.resumeRun(session), adapters("deny"));
+    const failed = await driveToDiscovery(restarted.manager.resumeRun(session, testGrant()), adapters("deny"), idleDeadline.timer);
     expect(failed).toMatchObject({ attempt: 2, status: "failed", failure: { reason: "policy_denied" } });
     return [before, JSON.stringify(restarted.manager.inspectRun(session.runId))];
   }

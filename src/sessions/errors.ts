@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 export const sessionErrorCodeSchema = z.enum([
-  "run_exists", "run_not_found", "run_locked", "run_terminal", "snapshot_mismatch",
+  "run_exists", "run_not_found", "run_locked", "run_terminal", "snapshot_mismatch", "grant_mismatch",
   "history_invalid", "lease_lost", "idempotency_conflict", "session_closed", "run_limit_reached",
 ]);
 export type SessionErrorCode = z.infer<typeof sessionErrorCodeSchema>;
@@ -12,6 +12,7 @@ const messages: Record<SessionErrorCode, string> = {
   run_locked: "Run is already leased.",
   run_terminal: "Run is terminal.",
   snapshot_mismatch: "Run snapshot does not match.",
+  grant_mismatch: "Run grant does not match.",
   history_invalid: "Run history is invalid.",
   lease_lost: "Run lease was lost.",
   idempotency_conflict: "Run event conflicts with a committed event.",

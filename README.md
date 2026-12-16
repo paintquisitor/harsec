@@ -55,6 +55,12 @@ Adaptery implementują kontrakty z core. Model może proponować zadania, ale ni
 - Na macOS synchronizacja plików przez `fsync` nie zapewnia gwarancji sprzętowego zapisu oferowanej przez `F_FULLFSYNC`.
 - **§9 i §17** — proponowany zapis statusów w JSON to małe litery. Status audytu, zadania i ustalenia mają osobne schematy.
 
+- Limit czasu bramki pochodzi z grantu przypisanego do sesji. Jego przekroczenie zapisuje `policy_error` lub `preflight_error`. Spóźniona odpowiedź nie potwierdza bramki. Zaufany adapter w procesie musi obsłużyć przerwanie bez zgłaszania wyjątku w nasłuchu sygnału.
+- Limity wejścia i wyjścia modelu liczymy w bajtach UTF-8 jako konserwatywną górną granicę liczby tokenów. `timeout_seconds` i `max_iterations` pozostają deklaratywne do wdrożenia schedulera i pętli agenta.
+- Ścieżki logiczne w snapshotach używają wyłącznie określonych znaków ASCII. Segment zakończony kropką jest odrzucany. Dopasowanie zakresu uwzględnia wielkość liter, a wbudowana lista blokad pomija wielkość liter. Obejmuje pliki `.env*` i `*.env`, katalogi takie jak `.git` i `.ssh`, pliki konfiguracji poświadczeń i rozszerzenia kluczy, również w kopiach zapasowych. Lista blokad jest heurystyczna: nie obejmuje m.in. `prod.env.local`, `config.env.bak`, `.npmrc.bak`, `id_rsa.bak`, `secrets.yaml`, `service-account.json`, `.s3cfg`, `.boto`, `.terraformrc` ani katalogu `terraform.tfstate.d/`.
+- Broker redaguje wiadomości jako tablicę i sprawdza każdą z nich oraz ich złączenie znakiem nowego wiersza. Sekret rozcięty w środku tokenu między wiadomościami (np. `https://user:` + `…@host`, `Bearer` + wartość, `ghp_` + reszta tokenu) może nie zostać wykryty, dlatego zaufany kod harnessu nie powinien dzielić treści w środku wiersza.
+- Licznik wywołań rośnie przed wykonaniem. Broker redaguje wiadomości jako tablicę i sprawdza każdą wiadomość oraz ich połączoną treść. Wykrycie pozostałych danych wrażliwych kończy żądanie przed naliczeniem wywołania. Bajty odpowiedzi modelu i odczytanego źródła rozliczamy według rzeczywistego zużycia po odpowiedzi. Po przekroczeniu czasu adapter zajmuje miejsce w limicie równoległości do zakończenia jego operacji. Awaria procesu może pominąć bajty aktywnych wywołań, do wysokości ich rezerwacji.
+
 ## Decyzje architektoniczne na start
 
 | ADR | Propozycja | Co pozostaje do weryfikacji |
@@ -76,8 +82,10 @@ Odbiór wymaga, aby odmowa polityki pomijała preflight, niedostępna izolacja k
 
 **Status magazynu dowodów (2026-12-16)** — wdrożono migrację schematu do v2, zapis zredagowanych artefaktów i kontrolę ich obecności przy wznowieniu. Etap 1 i Gate 0 pozostają otwarte.
 
+**Status zakresu, limitów i brokera (2026-12-16)** — wdrożono grant przebiegu (schemat v3), trwałe liczniki limitów, limit wznowień, limity czasu adapterów, wykonawcę narzędzi z kontrolą zakresu i atrapę brokera bez eksportu danych. Zaimplementowano i przetestowano na atrapach. Etap 1 i Gate 0 pozostają otwarte.
+
 Następne zadania w kolejności zależności
 
 1. Trwała sesja i dowody. Zapisz zdarzenie i checkpoint w jednej transakcji. Po restarcie nie powtarzaj zatwierdzonego zadania. Zmiana snapshotu wymaga nowego audytu.
-2. Egzekwowanie zakresu i limitów oraz broker atrap. Sprawdź odmowę poza zakresem, przekroczenie limitu i brak eksportu.
+2. Egzekwowanie zakresu i limitów oraz broker atrap wdrożono i przetestowano na danych syntetycznych. Operacje sprawdzają bramki bieżącej próby, a SQLite utrwala grant i liczniki. Broker przyjmuje wyłącznie atrapy w tym samym procesie. Etap 1 i Gate 0 pozostają otwarte.
 3. Rzeczywisty Sandbox Manager i pełny zestaw testów §16.3. Przed pierwszym rzeczywistym audytem udokumentuj spełnienie każdego warunku Gate 0.

@@ -1,3 +1,5 @@
+import { testGrant } from "./helpers/grant.js";
+import { idleDeadline } from "./helpers/timer.js";
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -53,7 +55,7 @@ function setup() {
   const manager = createSessionManager({
     repository: repo, evidence, newLeaseToken: () => (++lease).toString(16).padStart(32, "0"),
   });
-  return { db, repo, manager, run: manager.startRun(session) };
+  return { db, repo, manager, run: manager.startRun(session, testGrant()) };
 }
 
 function expectClosed(operation: () => unknown, code: string, forbidden: readonly string[] = []) {
@@ -180,7 +182,7 @@ it("rejects stale and consumed handles without executing a database write", asyn
   const { db, repo, manager, run } = setup();
   const stale = run.captureEvidence(draft);
   run.release();
-  const resumed = manager.resumeRun(session);
+  const resumed = manager.resumeRun(session, testGrant());
   expect(resumed.current().attempt).toBe(2);
 
   const before = repo.loadRun(session.runId);
@@ -191,7 +193,7 @@ it("rejects stale and consumed handles without executing a database write", asyn
 
   const handle = resumed.captureEvidence(draft);
   resumed.commit(start, [handle]);
-  const policy = await evaluatePolicyGate({ evaluate: async () => ({ decision: "allow" }) }, resumed.current());
+  const policy = await evaluatePolicyGate({ evaluate: async () => ({ decision: "allow" }) }, resumed.current(), idleDeadline);
   if (!policy.passed) throw new Error("Missing QA policy proof.");
   const pass = { kind: "pass_gate", proof: policy.proof } as const;
   const committed = repo.loadRun(session.runId);

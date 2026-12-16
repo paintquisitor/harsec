@@ -3,6 +3,8 @@ import { isDeepStrictEqual, types } from "node:util";
 import { z } from "zod";
 import { copyDataObject } from "../core/copy-data-object.js";
 import { EVIDENCE_LIMITS, evidenceRefSchema, type EvidenceHandle, type EvidenceRef } from "../core/evidence.js";
+import { addUsage, exceededLimit, LimitError, ZERO_USAGE, type RunUsage, type UsageLedger } from "../core/limits.js";
+import { createRunGrant, type RunGrant } from "../core/scope.js";
 import type { RunJournal } from "../core/run-journal.js";
 import {
   applyCommand, createRunState, replayEvents, RunTransitionError, runStateSchema, sessionIdSchema, toCheckpoint,
@@ -22,20 +24,33 @@ export interface SessionManagerOptions {
   readonly newLeaseToken?: () => string;
 }
 
-export interface DurableRun extends RunJournal {
+export interface DurableRun extends RunJournal, UsageLedger {
+  readonly grant: RunGrant;
+  isOpen(): boolean;
   captureEvidence(draft: unknown): EvidenceHandle;
   release(): void;
 }
 
+const durableRuns = new WeakSet<DurableRun>();
+
+export function isDurableRun(value: unknown): value is DurableRun {
+  return typeof value === "object" && value !== null && durableRuns.has(value as DurableRun);
+}
+
 export interface SessionManager {
-  startRun(session: unknown): DurableRun;
-  resumeRun(session: unknown): DurableRun;
+  startRun(session: unknown, grant: RunGrant): DurableRun;
+  resumeRun(session: unknown, grant: RunGrant): DurableRun;
   inspectRun(runId: unknown): RunState;
   listEvidence(runId: unknown): readonly EvidenceRef[];
   readEvidence(locator: unknown): { readonly ref: EvidenceRef; readonly content: string };
 }
 
 function verifyHistory(stored: StoredRun): RunState {
+  const { grant, usage } = stored;
+  if (Boolean(grant) !== Boolean(usage)
+    || (grant && usage && (stored.attempt > grant.limits.maxAttempts || exceededLimit(grant.limits, usage, {})))) {
+    throw new SessionError("history_invalid");
+  }
   try {
     const { state, checkpoints } = replayEvents(stored.session, stored.events);
     if (state.headSeq === stored.headSeq && state.attempt === stored.attempt
@@ -100,13 +115,34 @@ function resolveEvidence(
 
 function durableRun(
   repository: RunRepository, evidenceStore: EvidenceStore | undefined, initial: RunState, leaseToken: string,
+  grant: RunGrant, initialUsage: RunUsage,
 ): DurableRun {
   let current = initial;
+  let usage = initialUsage;
   let released = false;
   let poisoned = false;
 
-  return Object.freeze<DurableRun>({
+  const run = Object.freeze<DurableRun>({
     current: () => current,
+    grant,
+    isOpen: () => !released && !poisoned,
+    usage: () => usage,
+    charge(delta) {
+      if (released || poisoned) throw new SessionError("session_closed");
+      const next = addUsage(usage, delta);
+      const limit = exceededLimit(grant.limits, next, {});
+      if (limit) throw new LimitError(limit);
+      try {
+        const outcome = repository.chargeUsage({
+          runId: current.runId, leaseToken, attempt: current.attempt, expected: usage, next,
+        });
+        if (outcome !== "charged") throw new SessionError("lease_lost");
+      } catch (error) {
+        poisoned = true;
+        throw error;
+      }
+      return (usage = next);
+    },
     captureEvidence(draft) {
       if (released || poisoned) throw new SessionError("session_closed");
       return requireEvidence(evidenceStore).capture(bindingOf(current), draft);
@@ -139,12 +175,22 @@ function durableRun(
       released = true;
     },
   });
+  durableRuns.add(run);
+  return run;
 }
 
 function inputError(message: string): TypeError {
   const error = new TypeError(message);
   delete error.stack;
   return error;
+}
+
+function validGrant(value: unknown): RunGrant {
+  try {
+    return createRunGrant(value);
+  } catch {
+    throw inputError("Nieprawidłowe dane sesji uruchomienia.");
+  }
 }
 
 function validRunId(value: unknown): string {
@@ -180,19 +226,23 @@ export function createSessionManager({
   }
 
   return Object.freeze<SessionManager>({
-    startRun(session) {
+    startRun(session, inputGrant) {
       const state = createRunState(session);
+      const grant = validGrant(inputGrant);
       const token = leaseToken();
       const { runId, snapshotId } = state;
-      if (repository.insertRun({ runId, snapshotId }, token) === "exists") throw new SessionError("run_exists");
-      return durableRun(repository, evidence, state, token);
+      if (repository.insertRun({ runId, snapshotId }, token, grant) === "exists") throw new SessionError("run_exists");
+      return durableRun(repository, evidence, state, token, grant, ZERO_USAGE);
     },
-    resumeRun(session) {
+    resumeRun(session, inputGrant) {
       const requested = createRunState(session);
+      const grant = validGrant(inputGrant);
       const stored = load(requested.runId);
       if (stored.session.snapshotId !== requested.snapshotId) throw new SessionError("snapshot_mismatch");
       const current = verifyHistory(stored);
       if (current.status === "failed") throw new SessionError("run_terminal");
+      if (stored.grant && !isDeepStrictEqual(stored.grant, grant)) throw new SessionError("grant_mismatch");
+      if (current.attempt >= grant.limits.maxAttempts) throw new SessionError("run_limit_reached");
       if (stored.leased) throw new SessionError("run_locked");
 
       for (const ref of stored.evidence) requireEvidence(evidence).check(ref);
@@ -207,11 +257,12 @@ export function createSessionManager({
       const { state, event } = resumed;
       const token = leaseToken();
       const outcome = repository.acquireLease({
-        runId: current.runId, leaseToken: token, expectedHeadSeq: current.headSeq, event, checkpoint: toCheckpoint(state),
+        runId: current.runId, leaseToken: token, expectedHeadSeq: current.headSeq, event, checkpoint: toCheckpoint(state), grant,
       });
       if (outcome === "lease_held") throw new SessionError("run_locked");
       if (outcome === "lease_lost") throw new SessionError("lease_lost");
-      return durableRun(repository, evidence, state, token);
+      if (outcome === "grant_mismatch") throw new SessionError(outcome);
+      return durableRun(repository, evidence, state, token, grant, stored.usage ?? ZERO_USAGE);
     },
     inspectRun(runId) {
       return verifyHistory(load(validRunId(runId)));

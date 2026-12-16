@@ -1,3 +1,4 @@
+import { idleDeadline } from "./helpers/timer.js";
 import { expect, it } from "vitest";
 import { evaluatePolicyGate, type GateProof } from "../src/core/gates.js";
 import {
@@ -11,7 +12,7 @@ it("requires a real proof for the pending gate, run, snapshot and attempt", asyn
   const initial = createRunState(session);
   const state = applyCommand(initial, { kind: "start" }).state;
   const before = structuredClone(state);
-  const result = await evaluatePolicyGate(policy, state);
+  const result = await evaluatePolicyGate(policy, state, idleDeadline);
   if (!result.passed) throw new Error("Expected policy proof");
   const { proof } = result;
 
@@ -20,7 +21,7 @@ it("requires a real proof for the pending gate, run, snapshot and attempt", asyn
     expect(state).toEqual(before);
   }
   for (const context of [{ ...state, runId: "other-run" }, { ...state, snapshotId: "other-snapshot" }, { ...state, attempt: 2 }]) {
-    const other = await evaluatePolicyGate(policy, context);
+    const other = await evaluatePolicyGate(policy, context, idleDeadline);
     if (!other.passed) throw new Error("Expected policy proof");
     expect(() => applyCommand(state, { kind: "pass_gate", proof: other.proof })).toThrow(RunTransitionError);
     expect(state).toEqual(before);
@@ -36,7 +37,7 @@ it("requires a real proof for the pending gate, run, snapshot and attempt", asyn
 
 it("rejects malformed or out-of-order histories in replay and state validation", async () => {
   const { state: started, event: start } = applyCommand(createRunState(session), { kind: "start" });
-  const result = await evaluatePolicyGate(policy, started);
+  const result = await evaluatePolicyGate(policy, started, idleDeadline);
   if (!result.passed) throw new Error("Expected policy proof");
   const { state: advanced, event: pass } = applyCommand(started, { kind: "pass_gate", proof: result.proof });
   const { event: failed } = applyCommand(started, { kind: "fail_gate", gate: "policy", reason: "policy_denied" });

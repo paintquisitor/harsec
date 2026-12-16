@@ -19,7 +19,7 @@ export const policyDecisionSchema = z.discriminatedUnion("decision", [
 export type PolicyDecision = z.infer<typeof policyDecisionSchema>;
 
 export interface PolicyGate {
-  evaluate(request: PolicyCheckRequest): Promise<PolicyDecision>;
+  evaluate(request: PolicyCheckRequest, signal?: AbortSignal): Promise<PolicyDecision>;
 }
 
 export interface PreflightRequest {
@@ -33,5 +33,5 @@ export const preflightResultSchema = z.strictObject({
 export type PreflightResult = z.infer<typeof preflightResultSchema>;
 
 export interface SandboxPreflight {
-  check(request: PreflightRequest): Promise<PreflightResult>;
+  check(request: PreflightRequest, signal?: AbortSignal): Promise<PreflightResult>;
 }

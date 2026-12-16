@@ -1,3 +1,5 @@
+import { testGrant } from "./helpers/grant.js";
+import { idleDeadline } from "./helpers/timer.js";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, chmodSync, readFileSync } from "node:fs";
@@ -9,8 +11,10 @@ import {
   gateSchema, replayEvents, runStageSchema,
 } from "../src/core/run-state.js";
 import {
-  SCHEMA_VERSION, V1_GATES, V1_KINDS, V1_REASONS, V1_STAGES, V1_STATUSES,
+  SCHEMA_VERSION, V1_GATES, V1_KINDS, V1_REASONS, V1_STAGES, V1_STATUSES, V3_OPERATIONS,
 } from "../src/database/schema.js";
+import { ZERO_USAGE } from "../src/core/limits.js";
+import { runScopeSchema } from "../src/core/scope.js";
 import { evaluatePolicyGate } from "../src/core/gates.js";
 import { openEvidenceStore } from "../src/evidence/evidence-store.js";
 import { createSessionManager } from "../src/sessions/session-manager.js";
@@ -73,8 +77,9 @@ it("opens the v1 fixture with its history intact and matches a fresh schema", as
       const evidence = openEvidenceStore({ root: join(legacy.directory, "evidence"), clock: () => 1_700_000_000_000 });
       const manager = createSessionManager({ repository: migrated, evidence });
       expect(manager.listEvidence(session.runId)).toEqual([]);
-      const resumed = manager.resumeRun(session);
-      const policy = await evaluatePolicyGate({ evaluate: async () => ({ decision: "allow" }) }, resumed.current());
+      const resumed = manager.resumeRun(session, testGrant());
+      expect(migrated.loadRun(session.runId)).toMatchObject({ grant: testGrant(), usage: ZERO_USAGE });
+      const policy = await evaluatePolicyGate({ evaluate: async () => ({ decision: "allow" }) }, resumed.current(), idleDeadline);
       if (!policy.passed) throw new Error("Missing fixture policy proof");
       const handle = resumed.captureEvidence({
         kind: "policy_decision", source: "policy_gate", tool: { name: "fixture", version: "1" },
@@ -113,7 +118,7 @@ it("rolls back earlier DDL and leaves v1 intact when the last migration statemen
     expect(injected).toBe(true);
     expect(readSchema(dir.path)).toEqual(before);
     openFileStore(dir.path).close();
-    expect(readSchema(dir.path).version).toBe(2);
+    expect(readSchema(dir.path).version).toBe(3);
   } finally {
     dir.cleanup();
   }
@@ -212,7 +217,7 @@ it("rejects a future version in a pending WAL without checkpointing it", () => {
 
 it.each([
   ["v1 missing a trigger", true, "DROP TRIGGER runs_no_delete"],
-  ["v2 claiming to be v1", false, "PRAGMA user_version = 1"],
+  ["current schema claiming to be v1", false, "PRAGMA user_version = 1"],
 ] as const)("rejects %s without migrating it", (_label, legacy, sql) => {
   const dir = testDirectory();
   try {
@@ -226,5 +231,47 @@ it.each([
     expect(before.version).toBe(1);
   } finally {
     dir.cleanup();
+  }
+});
+
+it("keeps the v3 operation enum frozen", () => {
+  expect(V3_OPERATIONS).toEqual([runScopeSchema.shape.operation.value]);
+});
+
+it("migrates the v2 fixture and preserves its history and evidence reference", () => {
+  const fixture = new URL("./fixtures/state-v2.db", import.meta.url);
+  expect(createHash("sha256").update(readFileSync(fixture)).digest("hex"))
+    .toBe("b354012dd54b6ba971b2933479e5c88ef2b66433629a1425ccc5fca7b1452ab8");
+  const legacy = testDirectory();
+  const fresh = testDirectory();
+  try {
+    copyFileSync(fixture, legacy.path);
+    chmodSync(legacy.path, 0o600);
+    expect(readSchema(legacy.path).version).toBe(2);
+    const store = openFileStore(legacy.path);
+    try {
+      const manager = testManager(store);
+      expect(manager.inspectRun("fixture-v2-run")).toMatchObject({
+        stage: "discovery", attempt: 1, headSeq: 3, confirmedGates: ["policy", "isolation"],
+      });
+      const stored = store.loadRun("fixture-v2-run");
+      expect(stored).not.toHaveProperty("grant");
+      expect(stored).not.toHaveProperty("usage");
+      expect(manager.listEvidence("fixture-v2-run")).toEqual([{
+        kind: "tool_output", source: "scanner", tool: { name: "fixture", version: "1" },
+        runId: "fixture-v2-run", snapshotId: "fixture-v2-snapshot", seq: 1, ordinal: 0,
+        capturedAt: 1_700_000_000_000, mediaType: "text/plain", sizeBytes: 30,
+        sha256: createHash("sha256").update("Synthetic v2 fixture evidence.").digest("hex"),
+        redaction: { redactor: "default-v1", rules: {} },
+      }]);
+    } finally {
+      store.close();
+    }
+    openFileStore(fresh.path).close();
+    expect(readSchema(legacy.path)).toEqual(readSchema(fresh.path));
+    expect(readSchema(legacy.path).version).toBe(3);
+  } finally {
+    legacy.cleanup();
+    fresh.cleanup();
   }
 });
