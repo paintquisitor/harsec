@@ -5,6 +5,13 @@ execution:
   max_iterations: 3
   max_budget_usd: 0
   timeout_seconds: 1800
+  adapter_timeout_seconds: 60
+  max_model_calls: 50
+  max_model_request_bytes: 4194304
+  max_model_response_bytes: 1048576
+  max_tool_calls: 500
+  max_files_read: 200
+  max_source_bytes: 8388608
 security:
   authorized_targets_only: true
   read_only_source: true

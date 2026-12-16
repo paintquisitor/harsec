@@ -5,17 +5,19 @@ import { closeSync, constants, lstatSync, openSync, realpathSync, type BigIntSta
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { DatabaseSync, type DatabaseSyncOptions } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import { and, asc, eq, isNotNull, isNull } from "drizzle-orm";
+import { and, asc, eq, exists, isNotNull, isNull } from "drizzle-orm";
 import { drizzle, type NodeSQLiteDatabase } from "drizzle-orm/node-sqlite";
 import { z } from "zod";
 import { EVIDENCE_LIMITS, encodeRedactionRules, evidenceRefSchema, type EvidenceRef } from "../core/evidence.js";
+import { usageCounterSchema, ZERO_USAGE, type RunUsage } from "../core/limits.js";
+import { createRunGrant, encodeScope, type RunGrant } from "../core/scope.js";
 import {
   attemptSchema, CHECKPOINT_SCHEMA_VERSION, eventIdempotencyKey, headSeqSchema, idempotencyKeySchema,
   runCheckpointSchema, runEventSchema, runSessionSchema, sessionIdSchema,
   type RunCheckpoint, type RunEvent, type RunSession,
 } from "../core/run-state.js";
 import { StoreError, toStoreError } from "./errors.js";
-import { APPLICATION_ID, MIGRATIONS, runCheckpoints, runEvents, runEvidence, runs, SCHEMA_VERSION } from "./schema.js";
+import { APPLICATION_ID, MIGRATIONS, runCheckpoints, runEvents, runEvidence, runGrants, runs, runUsage, SCHEMA_VERSION } from "./schema.js";
 
 export type StoreLocation = { readonly kind: "memory" } | { readonly kind: "file"; readonly path: string };
 
@@ -33,6 +35,8 @@ export interface StoredRun {
   readonly events: readonly RunEvent[];
   readonly checkpoints: readonly RunCheckpoint[];
   readonly evidence: readonly EvidenceRef[];
+  readonly grant?: RunGrant;
+  readonly usage?: RunUsage;
 }
 
 export interface AppendRequest {
@@ -42,12 +46,22 @@ export interface AppendRequest {
   readonly event: RunEvent;
   readonly checkpoint: RunCheckpoint;
   readonly evidence?: readonly EvidenceRef[];
+  readonly grant?: RunGrant;
+}
+
+export interface UsageChargeRequest {
+  readonly runId: string;
+  readonly leaseToken: string;
+  readonly attempt: number;
+  readonly expected: RunUsage;
+  readonly next: RunUsage;
 }
 
 export interface RunRepository {
-  insertRun(session: RunSession, leaseToken: string): "inserted" | "exists";
+  insertRun(session: RunSession, leaseToken: string, grant?: RunGrant): "inserted" | "exists";
   loadRun(runId: string): StoredRun | undefined;
-  acquireLease(request: AppendRequest): "acquired" | "lease_held" | "lease_lost";
+  acquireLease(request: AppendRequest): "acquired" | "lease_held" | "lease_lost" | "grant_mismatch";
+  chargeUsage(request: UsageChargeRequest): "charged" | "lease_lost";
   appendStep(request: AppendRequest): "appended" | "already_committed" | "lease_lost" | "idempotency_conflict";
   releaseLease(runId: string, leaseToken: string): "released" | "not_held";
   close(): void;
@@ -222,6 +236,44 @@ function decodeEvidence(row: typeof runEvidence.$inferSelect): EvidenceRef {
   return parsed.data;
 }
 
+function decodeGrant(row: typeof runGrants.$inferSelect, session: RunSession): RunGrant {
+  const { runId, snapshotId, operation, scope, ...limits } = row;
+  try {
+    const grant = createRunGrant({ scope: JSON.parse(scope), limits });
+    if (runId === session.runId && snapshotId === session.snapshotId
+      && operation === grant.scope.operation && scope === encodeScope(grant.scope)) return grant;
+  } catch {
+    // Drop stored data and parser details.
+  }
+  throw new StoreError("row_invalid");
+}
+
+function validateGrant(input: unknown): RunGrant | undefined {
+  if (input === undefined) return undefined;
+  try {
+    return createRunGrant(input);
+  } catch {
+    throw new StoreError("store_constraint");
+  }
+}
+
+const callCountSchema = z.int().min(0).max(1_000_000);
+const byteCountSchema = z.int().min(0).max(1_073_741_824);
+const usageSchema = z.strictObject({
+  model_calls: callCountSchema,
+  model_request_bytes: byteCountSchema,
+  model_response_bytes: byteCountSchema,
+  tool_calls: callCountSchema,
+  files_read: callCountSchema,
+  source_bytes: byteCountSchema,
+  scope_denials: callCountSchema,
+}).readonly();
+
+const chargeSchema = z.strictObject({
+  runId: sessionIdSchema, leaseToken: leaseTokenSchema, attempt: attemptSchema,
+  expected: usageSchema, next: usageSchema,
+});
+
 const appendSchema = z.strictObject({
   runId: sessionIdSchema,
   leaseToken: leaseTokenSchema,
@@ -229,6 +281,7 @@ const appendSchema = z.strictObject({
   event: runEventSchema,
   checkpoint: runCheckpointSchema,
   evidence: z.array(evidenceRefSchema).max(EVIDENCE_LIMITS.maxRefsPerEvent).default([]),
+  grant: z.unknown().optional(),
 });
 
 function validateAppend(input: AppendRequest, resume: boolean): z.infer<typeof appendSchema> {
@@ -239,7 +292,7 @@ function validateAppend(input: AppendRequest, resume: boolean): z.infer<typeof a
   if (!request.success) throw new StoreError("store_constraint");
   const { runId, event, checkpoint, evidence } = request.data;
   if ((event.kind === "resumed") !== resume || checkpoint.runId !== runId
-    || (resume && evidence.length > 0)
+    || (resume ? evidence.length > 0 : request.data.grant !== undefined)
     || evidence.some((ref, index) => ref.runId !== runId || ref.snapshotId !== checkpoint.snapshotId
       || ref.seq !== event.seq || ref.ordinal !== index)
     || checkpoint.headSeq !== event.seq || checkpoint.attempt !== event.attempt
@@ -250,6 +303,17 @@ function validateAppend(input: AppendRequest, resume: boolean): z.infer<typeof a
 }
 
 type WriteTransaction = Parameters<Parameters<NodeSQLiteDatabase["transaction"]>[0]>[0];
+
+function insertGrant(tx: WriteTransaction, session: RunSession, grant: RunGrant): void {
+  const { scope, limits } = grant;
+  const insertedGrant = tx.insert(runGrants).values({
+    ...session, ...limits, operation: scope.operation, scope: encodeScope(scope),
+  }).run();
+  const insertedUsage = tx.insert(runUsage).values({ runId: session.runId, ...ZERO_USAGE }).run();
+  if (Number(insertedGrant.changes) !== 1 || Number(insertedUsage.changes) !== 1) {
+    throw new StoreError("store_io");
+  }
+}
 
 function insertStep(tx: WriteTransaction, { runId, event, checkpoint, evidence }: z.infer<typeof appendSchema>): void {
   const { seq, attempt, kind, from, to } = event;
@@ -322,16 +386,19 @@ function createRepository(client: DatabaseSync, file: boolean): RunRepository {
   });
 
   return {
-    insertRun(session, leaseToken) {
+    insertRun(session, leaseToken, inputGrant) {
       return transaction((tx) => {
         const parsed = runSessionSchema.safeParse(session);
         if (!parsed.success || !leaseTokenSchema.safeParse(leaseToken).success) {
           throw new StoreError("store_constraint");
         }
+        const grant = validateGrant(inputGrant);
         const { runId, snapshotId } = parsed.data;
         const result = tx.insert(runs).values({ runId, snapshotId, attempt: 1, headSeq: 0, leaseToken })
           .onConflictDoNothing({ target: runs.runId }).run();
-        return Number(result.changes) === 1 ? "inserted" : "exists";
+        if (Number(result.changes) !== 1) return "exists";
+        if (grant) insertGrant(tx, { runId, snapshotId }, grant);
+        return "inserted";
       });
     },
     loadRun(runId) {
@@ -346,9 +413,21 @@ function createRepository(client: DatabaseSync, file: boolean): RunRepository {
           .orderBy(asc(runCheckpoints.seq)).all();
         const evidence = db.select().from(runEvidence).where(eq(runEvidence.runId, runId))
           .orderBy(asc(runEvidence.seq), asc(runEvidence.ordinal)).all();
+        const session = Object.freeze({ runId: storedId, snapshotId });
+        const grantRow = db.select().from(runGrants).where(eq(runGrants.runId, runId)).get();
+        const usageRow = db.select().from(runUsage).where(eq(runUsage.runId, runId)).get();
+        if (Boolean(grantRow) !== Boolean(usageRow)) throw new StoreError("row_invalid");
+        let accounting: Pick<StoredRun, "grant" | "usage"> = {};
+        if (grantRow && usageRow) {
+          const { runId: usageId, ...counters } = usageRow;
+          const usage = usageSchema.safeParse(counters);
+          if (usageId !== storedId || !usage.success) throw new StoreError("row_invalid");
+          accounting = { grant: decodeGrant(grantRow, session), usage: usage.data };
+        }
         return Object.freeze({
+          ...accounting,
           evidence: Object.freeze(evidence.map(decodeEvidence)),
-          session: Object.freeze({ runId: storedId, snapshotId }), attempt, headSeq, leased: leaseToken !== null,
+          session, attempt, headSeq, leased: leaseToken !== null,
           events: Object.freeze(events.map(decodeEvent)), checkpoints: Object.freeze(checkpoints.map(decodeCheckpoint)),
         });
       });
@@ -357,6 +436,11 @@ function createRepository(client: DatabaseSync, file: boolean): RunRepository {
       return transaction((tx) => {
         const request = validateAppend(input, true);
         const { runId, leaseToken, event, expectedHeadSeq, checkpoint: { snapshotId: checkpointSnapshotId } } = request;
+        const grant = validateGrant(request.grant);
+        const binding = { runId, snapshotId: checkpointSnapshotId };
+        const pinned = tx.select().from(runGrants).where(eq(runGrants.runId, runId)).get();
+        if (pinned && pinned.snapshotId === checkpointSnapshotId
+          && !isDeepStrictEqual(decodeGrant(pinned, binding), grant)) return "grant_mismatch";
         if (event.seq !== expectedHeadSeq + 1) return "lease_lost";
         const result = tx.update(runs).set({ leaseToken, attempt: event.attempt, headSeq: event.seq })
           .where(and(eq(runs.runId, runId), isNull(runs.leaseToken), eq(runs.headSeq, expectedHeadSeq),
@@ -366,8 +450,27 @@ function createRepository(client: DatabaseSync, file: boolean): RunRepository {
             .where(and(eq(runs.runId, runId), eq(runs.snapshotId, checkpointSnapshotId))).get();
           return row && row.leaseToken !== null ? "lease_held" : "lease_lost";
         }
+        if (!pinned && grant) insertGrant(tx, binding, grant);
         insertStep(tx, request);
         return "acquired";
+      });
+    },
+    chargeUsage(input) {
+      return transaction((tx) => {
+        const parsed = chargeSchema.safeParse(input);
+        if (!parsed.success) throw new StoreError("store_constraint");
+        const { runId, leaseToken, attempt, expected, next } = parsed.data;
+        const counters = usageCounterSchema.options;
+        if (counters.some((counter) => next[counter] < expected[counter])) {
+          throw new StoreError("store_constraint");
+        }
+        const leasedRun = tx.select({ runId: runs.runId }).from(runs)
+          .where(and(eq(runs.runId, runId), eq(runs.leaseToken, leaseToken), eq(runs.attempt, attempt)));
+        const result = tx.update(runUsage).set(next).where(and(
+          eq(runUsage.runId, runId), exists(leasedRun),
+          ...counters.map((counter) => eq(runUsage[counter], expected[counter])),
+        )).run();
+        return Number(result.changes) === 1 ? "charged" : "lease_lost";
       });
     },
     appendStep(input) {

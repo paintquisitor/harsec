@@ -113,8 +113,69 @@ export const MIGRATION_V2: readonly string[] = Object.freeze([
   BEGIN SELECT RAISE(ABORT, 'evidence_not_head'); END`,
 ]);
 
+// Frozen values for the third schema version.
+export const V3_OPERATIONS = ["static_audit"] as const;
+
+export const MIGRATION_V3: readonly string[] = Object.freeze([
+  `CREATE TABLE run_grants (
+  run_id TEXT NOT NULL PRIMARY KEY,
+  snapshot_id TEXT NOT NULL,
+  operation TEXT NOT NULL CHECK (operation IN (${enumList(V3_OPERATIONS)})),
+  scope TEXT NOT NULL CHECK (length(scope) BETWEEN 2 AND 16384 AND json_valid(scope)),
+  max_attempts INTEGER NOT NULL CHECK (max_attempts BETWEEN 1 AND 10000),
+  max_parallel_calls INTEGER NOT NULL CHECK (max_parallel_calls BETWEEN 1 AND 64),
+  adapter_timeout_ms INTEGER NOT NULL CHECK (adapter_timeout_ms BETWEEN 1 AND 2147483647),
+  max_model_calls INTEGER NOT NULL CHECK (max_model_calls BETWEEN 0 AND 1000000),
+  max_model_request_bytes INTEGER NOT NULL CHECK (max_model_request_bytes BETWEEN 0 AND 1073741824),
+  max_model_response_bytes INTEGER NOT NULL CHECK (max_model_response_bytes BETWEEN 0 AND 1073741824),
+  max_tool_calls INTEGER NOT NULL CHECK (max_tool_calls BETWEEN 0 AND 1000000),
+  max_files_read INTEGER NOT NULL CHECK (max_files_read BETWEEN 0 AND 1000000),
+  max_source_bytes INTEGER NOT NULL CHECK (max_source_bytes BETWEEN 0 AND 1073741824),
+  FOREIGN KEY (run_id, snapshot_id) REFERENCES runs(run_id, snapshot_id)
+) STRICT, WITHOUT ROWID`,
+  `CREATE TRIGGER run_grants_no_update BEFORE UPDATE ON run_grants BEGIN SELECT RAISE(ABORT, 'append_only'); END`,
+  `CREATE TRIGGER run_grants_no_delete BEFORE DELETE ON run_grants BEGIN SELECT RAISE(ABORT, 'append_only'); END`,
+  `CREATE TABLE run_usage (
+  run_id TEXT NOT NULL PRIMARY KEY REFERENCES run_grants(run_id),
+  model_calls INTEGER NOT NULL CHECK (model_calls BETWEEN 0 AND 1000000),
+  model_request_bytes INTEGER NOT NULL CHECK (model_request_bytes BETWEEN 0 AND 1073741824),
+  model_response_bytes INTEGER NOT NULL CHECK (model_response_bytes BETWEEN 0 AND 1073741824),
+  tool_calls INTEGER NOT NULL CHECK (tool_calls BETWEEN 0 AND 1000000),
+  files_read INTEGER NOT NULL CHECK (files_read BETWEEN 0 AND 1000000),
+  source_bytes INTEGER NOT NULL CHECK (source_bytes BETWEEN 0 AND 1073741824),
+  scope_denials INTEGER NOT NULL CHECK (scope_denials BETWEEN 0 AND 1000000)
+) STRICT, WITHOUT ROWID`,
+  `CREATE TRIGGER run_usage_no_delete BEFORE DELETE ON run_usage BEGIN SELECT RAISE(ABORT, 'append_only'); END`,
+  `CREATE TRIGGER run_usage_monotonic BEFORE UPDATE ON run_usage
+  WHEN NEW.run_id IS NOT OLD.run_id OR NEW.model_calls < OLD.model_calls
+    OR NEW.model_request_bytes < OLD.model_request_bytes OR NEW.model_response_bytes < OLD.model_response_bytes
+    OR NEW.tool_calls < OLD.tool_calls OR NEW.files_read < OLD.files_read
+    OR NEW.source_bytes < OLD.source_bytes OR NEW.scope_denials < OLD.scope_denials
+  BEGIN SELECT RAISE(ABORT, 'monotonic'); END`,
+  `CREATE TRIGGER run_usage_leased BEFORE UPDATE ON run_usage
+  WHEN (SELECT lease_token FROM runs WHERE run_id = NEW.run_id) IS NULL
+  BEGIN SELECT RAISE(ABORT, 'not_leased'); END`,
+  `CREATE TRIGGER run_usage_within_grant BEFORE UPDATE ON run_usage
+  WHEN NEW.model_calls > (SELECT max_model_calls FROM run_grants WHERE run_id = NEW.run_id)
+    OR NEW.model_request_bytes > (SELECT max_model_request_bytes FROM run_grants WHERE run_id = NEW.run_id)
+    OR NEW.model_response_bytes > (SELECT max_model_response_bytes FROM run_grants WHERE run_id = NEW.run_id)
+    OR NEW.tool_calls > (SELECT max_tool_calls FROM run_grants WHERE run_id = NEW.run_id)
+    OR NEW.files_read > (SELECT max_files_read FROM run_grants WHERE run_id = NEW.run_id)
+    OR NEW.source_bytes > (SELECT max_source_bytes FROM run_grants WHERE run_id = NEW.run_id)
+  BEGIN SELECT RAISE(ABORT, 'limit'); END`,
+  `CREATE TRIGGER run_grants_no_replace BEFORE INSERT ON run_grants
+  WHEN EXISTS (SELECT 1 FROM run_grants WHERE run_id = NEW.run_id)
+  BEGIN SELECT RAISE(ABORT, 'append_only'); END`,
+  `CREATE TRIGGER run_usage_initial BEFORE INSERT ON run_usage
+  WHEN EXISTS (SELECT 1 FROM run_usage WHERE run_id = NEW.run_id)
+    OR (SELECT lease_token FROM runs WHERE run_id = NEW.run_id) IS NULL
+    OR NEW.model_calls <> 0 OR NEW.model_request_bytes <> 0 OR NEW.model_response_bytes <> 0
+    OR NEW.tool_calls <> 0 OR NEW.files_read <> 0 OR NEW.source_bytes <> 0 OR NEW.scope_denials <> 0
+  BEGIN SELECT RAISE(ABORT, 'invalid_initial_usage'); END`,
+]);
+
 // Each entry upgrades its index to the next version. Never edit released DDL.
-export const MIGRATIONS = Object.freeze([SCHEMA_V1, MIGRATION_V2]);
+export const MIGRATIONS = Object.freeze([SCHEMA_V1, MIGRATION_V2, MIGRATION_V3]);
 export const SCHEMA_VERSION = MIGRATIONS.length;
 
 // The DDL above governs storage. These declarations describe query columns.
@@ -167,3 +228,30 @@ export const runEvidence = sqliteTable("run_evidence", {
   redactions: text("redactions").notNull(),
   capturedAt: integer("captured_at").notNull(),
 }, (table) => [primaryKey({ columns: [table.runId, table.seq, table.ordinal] })]);
+
+export const runGrants = sqliteTable("run_grants", {
+  runId: text("run_id").notNull().primaryKey(),
+  snapshotId: text("snapshot_id").notNull(),
+  operation: text("operation").notNull(),
+  scope: text("scope").notNull(),
+  maxAttempts: integer("max_attempts").notNull(),
+  maxParallelCalls: integer("max_parallel_calls").notNull(),
+  adapterTimeoutMs: integer("adapter_timeout_ms").notNull(),
+  maxModelCalls: integer("max_model_calls").notNull(),
+  maxModelRequestBytes: integer("max_model_request_bytes").notNull(),
+  maxModelResponseBytes: integer("max_model_response_bytes").notNull(),
+  maxToolCalls: integer("max_tool_calls").notNull(),
+  maxFilesRead: integer("max_files_read").notNull(),
+  maxSourceBytes: integer("max_source_bytes").notNull(),
+});
+
+export const runUsage = sqliteTable("run_usage", {
+  runId: text("run_id").notNull().primaryKey(),
+  model_calls: integer("model_calls").notNull(),
+  model_request_bytes: integer("model_request_bytes").notNull(),
+  model_response_bytes: integer("model_response_bytes").notNull(),
+  tool_calls: integer("tool_calls").notNull(),
+  files_read: integer("files_read").notNull(),
+  source_bytes: integer("source_bytes").notNull(),
+  scope_denials: integer("scope_denials").notNull(),
+});

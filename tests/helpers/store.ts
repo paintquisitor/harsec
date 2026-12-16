@@ -1,3 +1,5 @@
+import { testGrant } from "./grant.js";
+import { idleDeadline } from "./timer.js";
 import { chmodSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -34,11 +36,11 @@ export function testManager(repository: RunRepository) {
   return createSessionManager({ repository, newLeaseToken: () => (++next).toString(16).padStart(32, "0") });
 }
 
-export async function runFresh(session: unknown, adapters: Parameters<typeof driveToDiscovery>[1]) {
+export async function runFresh(session: unknown, adapters: Parameters<typeof driveToDiscovery>[1], timer = idleDeadline.timer, grant = testGrant()) {
   const store = openTestStore();
   try {
-    const run = testManager(store).startRun(session);
-    return await driveToDiscovery(run, adapters);
+    const run = testManager(store).startRun(session, grant);
+    return await driveToDiscovery(run, adapters, timer);
   } finally {
     store.close();
   }

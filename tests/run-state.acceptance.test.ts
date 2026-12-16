@@ -1,3 +1,5 @@
+import { testGrant } from "./helpers/grant.js";
+import { idleDeadline } from "./helpers/timer.js";
 import { expect, it, vi } from "vitest";
 import type { PolicyDecision, PolicyGate, PreflightResult, SandboxPreflight } from "../src/core/contracts.js";
 import { applyCommand, RunTransitionError, runStatusSchema, type RunStage, type RunCommand } from "../src/core/run-state.js";
@@ -89,15 +91,15 @@ it.each<RunStage>(["initialize", "policy_check", "sandbox_preflight", "discovery
     const repository = openTestStore();
     const mocks = adapters();
     try {
-      const journal = testManager(repository).startRun(session);
+      const journal = testManager(repository).startRun(session, testGrant());
       if (stage !== "initialize") journal.commit({ kind: "start" });
       if (stage === "sandbox_preflight" || stage === "discovery") {
-        const policy = await evaluatePolicyGate(mocks.policy, journal.current());
+        const policy = await evaluatePolicyGate(mocks.policy, journal.current(), idleDeadline);
         if (!policy.passed) throw new Error("Expected policy proof");
         journal.commit({ kind: "pass_gate", proof: policy.proof });
       }
       if (stage === "discovery") {
-        const isolation = await evaluateIsolationGate(mocks.preflight, journal.current());
+        const isolation = await evaluateIsolationGate(mocks.preflight, journal.current(), idleDeadline);
         if (!isolation.passed) throw new Error("Expected isolation proof");
         journal.commit({ kind: "pass_gate", proof: isolation.proof });
       }
@@ -107,10 +109,10 @@ it.each<RunStage>(["initialize", "policy_check", "sandbox_preflight", "discovery
 
       const gate = stage === "sandbox_preflight" ? "isolation" : "policy";
       const evaluate = gate === "policy"
-        ? (context: typeof current) => evaluatePolicyGate(mocks.policy, context)
-        : (context: typeof current) => evaluateIsolationGate(mocks.preflight, context);
-      const wrongGate = gate === "policy" ? evaluateIsolationGate(mocks.preflight, current)
-        : evaluatePolicyGate(mocks.policy, current);
+        ? (context: typeof current) => evaluatePolicyGate(mocks.policy, context, idleDeadline)
+        : (context: typeof current) => evaluateIsolationGate(mocks.preflight, context, idleDeadline);
+      const wrongGate = gate === "policy" ? evaluateIsolationGate(mocks.preflight, current, idleDeadline)
+        : evaluatePolicyGate(mocks.policy, current, idleDeadline);
       const commands: Parameters<typeof journal.commit>[0][] = [
         { kind: "fail_gate", gate, reason: gate === "policy" ? "preflight_error" : "policy_denied" },
       ];
@@ -140,7 +142,7 @@ it("rejects every command after failure without changing state", async () => {
   const before = await runFresh(session, mocks);
   const snapshot = structuredClone(before);
 
-  const isolation = await evaluateIsolationGate(adapters().preflight, before);
+  const isolation = await evaluateIsolationGate(adapters().preflight, before, idleDeadline);
   if (!isolation.passed) throw new Error("Expected isolation proof");
   const commands: RunCommand[] = [
     { kind: "start" }, { kind: "resume" }, { kind: "pass_gate", proof: isolation.proof },

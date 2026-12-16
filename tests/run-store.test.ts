@@ -11,7 +11,8 @@ import {
 } from "../src/core/run-state.js";
 import { StoreError, toStoreError } from "../src/database/errors.js";
 import { defaultStatePath, type AppendRequest } from "../src/database/run-repository.js";
-import { runCheckpoints, runEvents, runEvidence, runs } from "../src/database/schema.js";
+import { runCheckpoints, runEvents, runEvidence, runGrants, runs, runUsage } from "../src/database/schema.js";
+import { testGrant } from "./helpers/grant.js";
 import { openFileStore, openTestStore, tamper, testDirectory } from "./helpers/store.js";
 
 const session = { runId: "test-run", snapshotId: "test-snapshot" };
@@ -116,7 +117,7 @@ it("rejects a junk file with a closed corruption error", () => {
 
 it.each([
   ["PRAGMA application_id = 42", "store_schema_unsupported"],
-  ["PRAGMA user_version = 3", "store_schema_unsupported"],
+  ["PRAGMA user_version = 4", "store_schema_unsupported"],
   ["CREATE TABLE extra (name TEXT) STRICT", "store_schema_mismatch"],
   ["ANALYZE", "store_schema_mismatch"],
   ["DROP TRIGGER run_events_no_update", "store_schema_mismatch"],
@@ -198,7 +199,7 @@ it("matches Drizzle columns to SQLite and enforces append-only rows and run iden
   const client = new DatabaseSync(":memory:");
   const store = openTestStore(() => client);
   try {
-    for (const table of [runs, runEvents, runCheckpoints, runEvidence]) {
+    for (const table of [runs, runEvents, runCheckpoints, runEvidence, runGrants, runUsage]) {
       const { name, columns, primaryKeys } = getTableConfig(table);
       const rows = client.prepare(`PRAGMA table_xinfo(${name})`).all();
       expect(columns.map((column) => ({
@@ -312,6 +313,25 @@ it("refuses a stale acquisition head and a second acquisition", () => {
     const leased = store.loadRun(session.runId);
     expect(store.acquireLease(request)).toBe("lease_held");
     expect(store.loadRun(session.runId)).toEqual(leased);
+  } finally {
+    store.close();
+  }
+});
+
+it("rejects a different grant during lease acquisition without writing", () => {
+  const client = new DatabaseSync(":memory:");
+  const store = openTestStore(() => client);
+  try {
+    const grant = testGrant();
+    expect(store.insertRun(session, token, grant)).toBe("inserted");
+    expect(store.releaseLease(session.runId, token)).toBe("released");
+    const before = store.loadRun(session.runId);
+    const changes = client.prepare("SELECT total_changes() AS count");
+    const writes = changes.get()?.count;
+    expect(store.acquireLease({ ...resumeRequest(), grant: testGrant({ maxFilesRead: 1 }) })).toBe("grant_mismatch");
+    expect(changes.get()?.count).toBe(writes);
+    expect(store.loadRun(session.runId)).toEqual(before);
+    expect(store.acquireLease({ ...resumeRequest(), grant })).toBe("acquired");
   } finally {
     store.close();
   }
