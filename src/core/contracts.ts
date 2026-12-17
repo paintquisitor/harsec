@@ -24,6 +24,7 @@ export interface PolicyGate {
 
 export interface PreflightRequest {
   runId: string;
+  snapshotId: string;
   profile: "static";
 }
 

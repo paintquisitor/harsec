@@ -74,7 +74,7 @@ export async function evaluateIsolationGate(preflight: SandboxPreflight, context
   const { runId, snapshotId, attempt } = context;
   const check = await checkAdapter(
     deadline,
-    (signal) => preflight.check({ runId, profile: "static" }, signal),
+    (signal) => preflight.check({ runId, snapshotId, profile: "static" }, signal),
     preflightResultSchema,
     "preflight_error",
   );

@@ -12,6 +12,7 @@
   "scripts": {
     "build": "tsc",
     "test": "vitest run",
+    "test:sandbox": "npm run build && SH_SANDBOX_IT=1 vitest run tests/sandbox.integration.test.ts",
     "check": "npm run build && npm test && node dist/cli/index.js check-config && tsc -p tsconfig.test.json"
   },
   "dependencies": {

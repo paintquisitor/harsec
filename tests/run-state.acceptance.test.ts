@@ -206,5 +206,5 @@ it("passes exactly the contract's own request keys to each adapter", async () =>
   const policyRequest = mocks.policy.evaluate.mock.calls[0]?.[0];
   const preflightRequest = mocks.preflight.check.mock.calls[0]?.[0];
   expect(new Set(Reflect.ownKeys(policyRequest!))).toEqual(new Set(["runId", "snapshotId", "operation"]));
-  expect(new Set(Reflect.ownKeys(preflightRequest!))).toEqual(new Set(["runId", "profile"]));
+  expect(new Set(Reflect.ownKeys(preflightRequest!))).toEqual(new Set(["runId", "snapshotId", "profile"]));
 });
