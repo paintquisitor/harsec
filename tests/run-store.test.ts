@@ -30,7 +30,7 @@ function resumeRequest(): AppendRequest {
 
 it("restricts filesystem imports in application code", () => {
   const src = new URL("../src/", import.meta.url);
-  const allowed = ["database/run-repository.ts", "cli/index.ts", "evidence/artifact-files.ts"];
+  const allowed = ["database/run-repository.ts", "cli/index.ts", "evidence/artifact-files.ts", "sandbox/host-files.ts"];
   const offenders = readdirSync(src, { recursive: true, encoding: "utf8" }).filter((path) =>
     path.endsWith(".ts") && !allowed.includes(path)
     && /\b(?:from\s*|(?:import|require)\s*(?:\(\s*)?)["'](?:node:)?fs(?:\/promises)?["']/

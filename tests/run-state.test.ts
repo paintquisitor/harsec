@@ -150,7 +150,7 @@ it("wchodzi do discovery dokładnie raz i utrzymuje status running", async () =>
     ],
   });
   expect(mocks.policy.evaluate).toHaveBeenCalledExactlyOnceWith({ ...session, operation: "static_audit" }, expect.any(AbortSignal));
-  expect(mocks.preflight.check).toHaveBeenCalledExactlyOnceWith({ runId: session.runId, profile: "static" }, expect.any(AbortSignal));
+  expect(mocks.preflight.check).toHaveBeenCalledExactlyOnceWith({ runId: session.runId, snapshotId: session.snapshotId, profile: "static" }, expect.any(AbortSignal));
   const proof = await evaluateIsolationGate(adapters().preflight, state, idleDeadline);
   if (!proof.passed) throw new Error("Expected isolation proof");
   expectRefused(state, { kind: "pass_gate", proof: proof.proof });

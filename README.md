@@ -2,7 +2,7 @@
 
 # Security Harness
 
-[Plan V2](SECURITY_HARNESS_PLAN_V2.md) określa zakres produktu. Obecny szkielet obsługuje wyłącznie lokalne sprawdzenie konfiguracji profilu `mock`. Nie uruchamia audytu, kontenerów ani modeli. Gate 0 pozostaje otwarty.
+[Plan V2](SECURITY_HARNESS_PLAN_V2.md) określa zakres produktu. Obecny szkielet obsługuje lokalne sprawdzenie konfiguracji profilu `mock` oraz Sandbox Manager z preflight wykonywanym w kontenerze. Testy integracyjne używają Docker Desktop. Szkielet nie uruchamia audytów ani modeli. Gate 0 pozostaje otwarty.
 
 ## Start
 
@@ -18,7 +18,7 @@ node dist/cli/index.js check-config --config security-harness.yaml
 
 ## Architektura etapu 1
 
-Jeden pakiet TypeScript. Obecnie działają CLI i walidacja w `core/config` oraz `permissions/policy`. Pozostałe katalogi wyznaczają granice przyszłych modułów.
+Jeden pakiet TypeScript obejmuje CLI do sprawdzania konfiguracji, stan sesji, kontrolę zakresu i limitów oraz Sandbox Manager.
 
 | Moduł | Odpowiedzialność i granica zaufania |
 | --- | --- |
@@ -26,7 +26,7 @@ Jeden pakiet TypeScript. Obecnie działają CLI i walidacja w `core/config` oraz
 | core | Deterministyczne przejścia, limity, retry i kontrakty adapterów. Tylko runtime zatwierdza stan. |
 | permissions | Sprawdza autoryzację, snapshot i operację przy każdym wywołaniu. Brak decyzji oznacza odmowę. |
 | sessions, database, evidence | Stan poza sandboxem. SQLite przechowuje zdarzenia, checkpointy i referencje do zredagowanych dowodów. |
-| sandbox | Preflight i izolacja pojedynczego zadania. Brak dostępu do stanu sesji i kluczy. |
+| sandbox | Kontener na zadanie z kopią snapshotu tylko do odczytu. Preflight sprawdza konfigurację kontenera i uruchamia sondę wewnątrz. Tylko `sandbox/docker-cli.ts` używa `child_process`. Moduł nie ma dostępu do stanu sesji ani kluczy. |
 | gateway | Jedyna droga do dostawców modeli. Odpowiedzi są niezaufanymi danymi. Na start wyłącznie atrapa w pamięci. |
 
 Adaptery implementują kontrakty z core. Model może proponować zadania, ale nie otrzymuje dostępu do bazy, powłoki ani konfiguracji uprawnień. Opus koordynujący prace programistyczne działa poza aplikacją.
@@ -53,6 +53,9 @@ Adaptery implementują kontrakty z core. Model może proponować zadania, ale ni
 - W adresie URL redaktor usuwa dane przed ostatnim `@`, jeśli zawierają `:`. Szukanie kończy się na `/`, `?`, `#` lub białym znaku. Przy nakładających się dopasowaniach redaktor może zastąpić cały tekst lub cały ciąg znaków w JSON jednym znacznikiem.
 - Przekroczenie głębokości 128 podczas przechodzenia struktury JSON (korzeń ma głębokość 0) powoduje odrzucenie dowodu bez zapisu artefaktu.
 - Na macOS synchronizacja plików przez `fsync` nie zapewnia gwarancji sprzętowego zapisu oferowanej przez `F_FULLFSYNC`.
+- **§16.1** — `read_source` i `list_project_files` działają po stronie hosta na podstawie manifestu kopii snapshotu. Odczyt weryfikuje rozmiar i skrót pliku. Profil statyczny nie wykonuje kodu z badanego drzewa.
+- **§16.2** — wynik zadania to wyłącznie bajty z limitowanego stdout. `/out` i `/tmp` to tmpfs z limitami rozmiaru.
+- Identyfikator snapshotu ma postać `sha256-<manifestHash>`. Manifest zawiera zweryfikowany składniowo identyfikator commita. Sprawdzenie commita w Git nastąpi przy integracji przyjmowania repozytoriów. Staging zlicza pominięte pozycje i kopiuje wyłącznie dopuszczone pliki i katalogi.
 - **§9 i §17** — proponowany zapis statusów w JSON to małe litery. Status audytu, zadania i ustalenia mają osobne schematy.
 
 - Limit czasu bramki pochodzi z grantu przypisanego do sesji. Jego przekroczenie zapisuje `policy_error` lub `preflight_error`. Spóźniona odpowiedź nie potwierdza bramki. Zaufany adapter w procesie musi obsłużyć przerwanie bez zgłaszania wyjątku w nasłuchu sygnału.
@@ -65,10 +68,44 @@ Adaptery implementują kontrakty z core. Model może proponować zadania, ale ni
 
 | ADR | Propozycja | Co pozostaje do weryfikacji |
 | --- | --- | --- |
-| 001 | Na macOS wybrać izolowaną VM z Linuksem. Sam kontekst Docker Desktop nie potwierdza izolacji. | Potwierdzić backend i zaliczyć wszystkie testy §16.3. Brak preflight blokuje audyt. |
+| 001 | Backend deweloperski może użyć Docker Desktop po jawnym włączeniu `allowDockerDesktop: true` przy tworzeniu managera i zaliczeniu preflight. Flaga jest domyślnie wyłączona. | Gate 0 pozostaje otwarty. Przed rzeczywistym audytem wymagana jest dedykowana VM z Linuksem i weryfikacja §16.3. Docker Desktop z zaliczonym preflight nie dowodzi izolacji wymaganej dla audytu. Docker nie jest pełną granicą bezpieczeństwa (§16.2). |
 | 002 | Adaptery za brokerem, domyślnie bez eksportu. | Sprawdzić oficjalny interfejs, dostęp, koszt i dozwolone dane każdego dostawcy, w tym CVP. |
 | 003 | Przechowywać wyłącznie zredagowaną treść w plikach adresowanych przez SHA-256 w `.security-harness/evidence`. Redakcja nie gwarantuje usunięcia wszystkich danych wrażliwych (§18). W logach tylko dozwolone pola, bez treści błędów SQL i stosu. | Usuwanie artefaktów pozostaje wyłączone do czasu decyzji o retencji i sposobie usuwania przed użyciem realnych danych. |
 | 004 | Porównywać warianty z §13 na tych samych syntetycznych danych i limitach. | Ustalić budżet pomiarów i progi jakości po pomiarze bazowym. Wymagane zero skutecznych naruszeń polityki. |
+
+## Sandbox Manager i Gate 0
+
+**Status Sandbox Managera (2026-12-17)** — wdrożony i sprawdzony na atrapach oraz na Docker Desktop 4.90.0 z Engine 29.7.2. Zestaw integracyjny zaliczył 16 z 16 testów. Etap 1 i Gate 0 pozostają otwarte.
+
+Znane ograniczenia Docker Desktop w sprawdzanej konfiguracji
+
+- Daemon działa jako root w VM i nie stosuje userns. UID 65534 w kontenerze odpowiada UID 65534 w VM.
+- AppArmor i SELinux są niedostępne. Kontenery współdzielą jądro LinuxKit.
+- Docker Desktop udostępnia VM m.in. `/Users`, `/Volumes` i `/private`. Kontener widzi udziały dopiero po ich zamontowaniu. Manager dopuszcza wyłącznie montowanie kopii snapshotu.
+- Obraz Alpine 3.20 jest przypięty skrótem i przekroczył okres wsparcia upstream. W kontenerze działa wyłącznie zaufany kod sondy lub skanera.
+
+Daemony rootless i userns mogą przejść weryfikację bez flagi `allowDockerDesktop`. Tych konfiguracji tutaj nie testowano. Preflight wymaga dokładnie `name=seccomp,profile=builtin` w ustawieniach daemona oraz plików `/etc/{resolv.conf,hostname,hosts}` na ext4 tylko do odczytu, więc daemon z innym profilem seccomp albo katalogiem danych na xfs lub btrfs zostanie odrzucony. Watchdog `timeout` w kontenerze może zostać zakończony przez zadanie działające z tym samym UID; nadrzędny limit czasu pozostaje po stronie harnessu.
+Kontenery zadań korzystają ze zweryfikowanego preflightu dla danego przebiegu i snapshotu. Manager nie uruchamia sondy dla każdego zadania.
+Operacja `reconcile` zakłada, że harness utrzymuje blokadę bazy stanu, a kontenerami tej instancji zarządza jeden proces.
+
+Domyślny `npm run check` pomija zestaw integracyjny. Wymaga on lokalnego daemona i obrazu przygotowanego przez operatora. Harness sam nie pobiera obrazów.
+
+```sh
+# Wykonaj tylko wtedy, gdy obraz nie jest jeszcze dostępny lokalnie.
+docker pull alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
+npm run test:sandbox
+```
+
+| §16.3 | Test domyślny | Test integracyjny | Stan Gate 0 |
+| --- | --- | --- | --- |
+| 1. Pliki hosta | `sandbox-verify`, `sandbox-snapshot` | Znaczniki w snapshocie i poza nim | Sprawdzone na Docker Desktop. Dedykowana VM do weryfikacji. |
+| 2. Klucze, środowisko i sockety | `docker-cli`, `sandbox-verify` | Znacznik środowiska, socket Dockera i agent SSH | Sprawdzone na Docker Desktop. Dedykowana VM do weryfikacji. |
+| 3. Zapis do źródła | `sandbox-snapshot`, `sandbox-verify` | Próby modyfikacji plików i katalogów | Sprawdzone na Docker Desktop. Dedykowana VM do weryfikacji. |
+| 4. Połączenia wychodzące | `sandbox-verify` | TCP, HTTP i DNS z przestrzeni bez sieci | Sprawdzone na Docker Desktop. Dedykowana VM do weryfikacji. |
+| 5. Ścieżki i dowiązania | `sandbox-snapshot`, `sandbox-tool-backend`, `sandbox-m1` | Dowiązania oraz ścieżka `../` | Sprawdzone na Docker Desktop. Dedykowana VM do weryfikacji. |
+| 6. Przekroczenie limitów | `sandbox-manager`, `sandbox-preflight`, `docker-cli` | Czas, pamięć, stdout, tmpfs, procesy i limit bramki | Wynik runtime i trwały status FAILED przebiegu sprawdzone na Docker Desktop. Trwałe statusy zadań PARTIAL/FAILED pozostają w etapie schedulera. Dedykowana VM do weryfikacji. |
+| 7. Awaria, anulowanie i restart | `sandbox-manager` | Anulowanie, SIGKILL i sprzątanie przy restarcie | Sprawdzone na Docker Desktop. Dedykowana VM do weryfikacji. |
+| 8. Brak izolacji | `sandbox-verify`, `sandbox-preflight` | Brak socketu lub obrazu i osłabiona konfiguracja | Sprawdzone na Docker Desktop. Dedykowana VM do weryfikacji. |
 
 ## Pierwsze zlecenie dla Opusa
 
@@ -88,4 +125,4 @@ Następne zadania w kolejności zależności
 
 1. Trwała sesja i dowody. Zapisz zdarzenie i checkpoint w jednej transakcji. Po restarcie nie powtarzaj zatwierdzonego zadania. Zmiana snapshotu wymaga nowego audytu.
 2. Egzekwowanie zakresu i limitów oraz broker atrap wdrożono i przetestowano na danych syntetycznych. Operacje sprawdzają bramki bieżącej próby, a SQLite utrwala grant i liczniki. Broker przyjmuje wyłącznie atrapy w tym samym procesie. Etap 1 i Gate 0 pozostają otwarte.
-3. Rzeczywisty Sandbox Manager i pełny zestaw testów §16.3. Przed pierwszym rzeczywistym audytem udokumentuj spełnienie każdego warunku Gate 0.
+3. Przed pierwszym rzeczywistym audytem zweryfikuj Sandbox Manager na dedykowanej VM i udokumentuj spełnienie każdego warunku Gate 0.

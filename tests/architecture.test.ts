@@ -8,8 +8,16 @@ it("keeps network and process APIs out of application code and clocks out of cor
   const offenders = files.filter((path) => {
     const source = readFileSync(new URL(path, src), "utf8");
     const imports = [...source.matchAll(/\b(?:from\s*|(?:import|require)\s*(?:\(\s*)?)["']([^"']+)["']/g)];
-    return imports.some(([, name]) => /^(?:node:)?(?:http|https|http2|net|tls|dgram|dns|child_process|worker_threads|cluster|inspector)(?:\/|$)/.test(name ?? ""))
+    const dockerCli = path === "sandbox/docker-cli.ts";
+    const childProcessImports = imports.filter(([, name]) => /^(?:node:)?child_process(?:\/|$)/.test(name ?? ""));
+    return imports.some(([, name]) => /^(?:node:)?(?:http|https|http2|net|tls|dgram|dns|worker_threads|cluster|inspector)(?:\/|$)/.test(name ?? ""))
+      || (dockerCli
+        ? childProcessImports.length !== 1 || !/^import \{ spawn \} from "node:child_process";$/m.test(source)
+          || /\bexec(?:Sync|File|FileSync)?\b|shell\s*:\s*true|process\.env/.test(source)
+        : childProcessImports.length !== 0 || /\bspawn\s*\(/.test(source))
       || /\b(?:fetch\s*\(|(?:WebSocket|EventSource|XMLHttpRequest)\b)/.test(source)
+      || (path.startsWith("sandbox/") && imports.some(([, name]) =>
+        /(?:^|\/)(?:database|sessions|evidence|gateway)(?:\/|$)/.test(name ?? "")))
       || (path.startsWith("core/") && (
         imports.some(([, name]) => /^node:(?!(?:util|crypto)$)/.test(name ?? ""))
         || /\b(?:Date|setTimeout|performance|Math\.random)\b/.test(source)

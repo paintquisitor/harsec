@@ -91,7 +91,7 @@ it.each([
   expect(state.events.filter(({ kind }) => kind === "started")).toHaveLength(1);
   expect(state.events.filter(({ from, to }) => from !== "discovery" && to === "discovery")).toHaveLength(1);
   expect(mocks.policy.evaluate).toHaveBeenCalledExactlyOnceWith({ ...session, operation: "static_audit" }, expect.any(AbortSignal));
-  expect(mocks.preflight.check).toHaveBeenCalledExactlyOnceWith({ runId: session.runId, profile: "static" }, expect.any(AbortSignal));
+  expect(mocks.preflight.check).toHaveBeenCalledExactlyOnceWith({ runId: session.runId, snapshotId: session.snapshotId, profile: "static" }, expect.any(AbortSignal));
   expect(manager.inspectRun(session.runId)).toEqual(state);
   expect(repository.loadRun(session.runId)?.checkpoints).toHaveLength(state.events.length);
 });
