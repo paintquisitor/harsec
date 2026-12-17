@@ -11,8 +11,11 @@ import {
   gateSchema, replayEvents, runStageSchema,
 } from "../src/core/run-state.js";
 import {
-  SCHEMA_VERSION, V1_GATES, V1_KINDS, V1_REASONS, V1_STAGES, V1_STATUSES, V3_OPERATIONS,
+  SCHEMA_VERSION, V1_GATES, V1_KINDS, V1_REASONS, V1_STAGES, V1_STATUSES, V3_OPERATIONS, V4_TASK_KINDS, V4_TASK_REASONS, V4_TASK_STATUSES, V4_OUTCOMES,
 } from "../src/database/schema.js";
+import { runScheduler } from "../src/core/scheduler.js";
+import { ledgerOutcomeSchema, taskKindSchema, taskReasonSchema, taskTerminalStatusSchema } from "../src/core/task-ledger.js";
+import { done, readyRun, spec, taskSchedule } from "./helpers/plan.js";
 import { ZERO_USAGE } from "../src/core/limits.js";
 import { runScopeSchema } from "../src/core/scope.js";
 import { evaluatePolicyGate } from "../src/core/gates.js";
@@ -118,7 +121,7 @@ it("rolls back earlier DDL and leaves v1 intact when the last migration statemen
     expect(injected).toBe(true);
     expect(readSchema(dir.path)).toEqual(before);
     openFileStore(dir.path).close();
-    expect(readSchema(dir.path).version).toBe(3);
+    expect(readSchema(dir.path).version).toBe(SCHEMA_VERSION);
   } finally {
     dir.cleanup();
   }
@@ -269,9 +272,99 @@ it("migrates the v2 fixture and preserves its history and evidence reference", (
     }
     openFileStore(fresh.path).close();
     expect(readSchema(legacy.path)).toEqual(readSchema(fresh.path));
-    expect(readSchema(legacy.path).version).toBe(3);
+    expect(readSchema(legacy.path).version).toBe(SCHEMA_VERSION);
   } finally {
     legacy.cleanup();
     fresh.cleanup();
   }
+});
+
+const v3 = new URL("./fixtures/state-v3.db", import.meta.url);
+
+function copyV3(path: string) {
+  copyFileSync(v3, path);
+  chmodSync(path, 0o600);
+}
+
+it("keeps the v4 DDL task enums frozen", () => {
+  expect(V4_TASK_KINDS).toEqual(taskKindSchema.options);
+  expect(V4_TASK_STATUSES).toEqual(taskTerminalStatusSchema.options);
+  expect(V4_TASK_REASONS).toEqual(taskReasonSchema.options);
+  expect(V4_OUTCOMES).toEqual(ledgerOutcomeSchema.options);
+});
+
+it("upgrades the pinned v3 fixture, preserves accounting and evidence, and schedules after resume", async () => {
+  expect(createHash("sha256").update(readFileSync(v3)).digest("hex"))
+    .toBe("555bf00f604aeae4fd2cd08cf13c5160abaf279576eabdd8a02b0f25a4ca2139");
+  const legacy = testDirectory();
+  const fresh = testDirectory();
+  const identity = { runId: "fixture-v3-run", snapshotId: "fixture-v3-snapshot" };
+  try {
+    copyV3(legacy.path);
+    expect(readSchema(legacy.path).version).toBe(3);
+    const repository = openFileStore(legacy.path);
+    try {
+      const evidence = openEvidenceStore({ root: join(legacy.directory, "evidence"), clock: () => 1_700_000_000_000 });
+      const manager = createSessionManager({ repository, evidence });
+      const stored = repository.loadRun(identity.runId)!;
+      expect(stored.grant).toEqual(testGrant({ maxAttempts: 3 }));
+      expect(stored.usage).toEqual({ ...ZERO_USAGE, tool_calls: 1, files_read: 1, source_bytes: 10 });
+      expect(manager.inspectRun(identity.runId)).toMatchObject({ stage: "discovery", headSeq: 3, attempt: 1 });
+      expect(manager.inspectRun("fixture-v3-failed")).toMatchObject({ status: "failed", failure: { reason: "policy_denied" } });
+      expect(manager.inspectTasks(identity.runId)).toMatchObject({ phase: "unplanned", tasks: [], events: [] });
+      const [ref] = manager.listEvidence(identity.runId);
+      expect(ref).toMatchObject({ seq: 1, ordinal: 0, capturedAt: 1_700_000_000_000, tool: { name: "fixture", version: "1" },
+        sha256: createHash("sha256").update("Synthetic v3 fixture evidence.").digest("hex") });
+      evidence.capture({ ...identity, attempt: 1 }, {
+        kind: "tool_output", source: "scanner", tool: { name: "fixture", version: "1" },
+        mediaType: "text/plain", content: "Synthetic v3 fixture evidence.",
+      });
+      const run = manager.resumeRun(identity, stored.grant!);
+      await readyRun(run);
+      expect(await runScheduler({
+        run, timer: idleDeadline.timer, executor: { accepts: () => true, execute: async ({ spec }) => done(spec.checks) },
+      }, { plan: [spec("fixture-check")], options: taskSchedule })).toMatchObject({ kind: "closed", outcome: "completed" });
+      expect(manager.readEvidence({ runId: identity.runId, seq: 1, ordinal: 0 }).content).toBe("Synthetic v3 fixture evidence.");
+      run.release();
+    } finally { repository.close(); }
+    openFileStore(fresh.path).close();
+    expect(readSchema(legacy.path)).toEqual(readSchema(fresh.path));
+    expect(readSchema(legacy.path).version).toBe(4);
+  } finally { legacy.cleanup(); fresh.cleanup(); }
+});
+
+it("rejects a v3 fixture missing a trigger before migration", () => {
+  const legacy = testDirectory();
+  try {
+    copyV3(legacy.path);
+    const client = new DatabaseSync(legacy.path);
+    try { client.exec("DROP TRIGGER run_usage_within_grant"); } finally { client.close(); }
+    const before = readSchema(legacy.path);
+    expect(() => openFileStore(legacy.path)).toThrow(expect.objectContaining({ code: "store_schema_mismatch" }));
+    expect(readSchema(legacy.path)).toEqual(before);
+  } finally { legacy.cleanup(); }
+});
+
+it("rolls back mid-v4 DDL and leaves the v3 schema intact", () => {
+  const legacy = testDirectory();
+  try {
+    copyV3(legacy.path);
+    const before = readSchema(legacy.path);
+    let injected = false;
+    expect(() => openFileStore(legacy.path, (path, options) => {
+      const client = new DatabaseSync(path, options);
+      const exec = client.exec.bind(client);
+      client.exec = (sql) => {
+        if (sql.startsWith("CREATE TABLE task_checkpoints")) {
+          injected = true;
+          throw new Error("synthetic migration fault");
+        }
+        exec(sql);
+      };
+      return client;
+    })).toThrow(expect.objectContaining({ code: "store_io" }));
+    expect(injected).toBe(true);
+    expect(readSchema(legacy.path)).toEqual(before);
+    expect(before.version).toBe(3);
+  } finally { legacy.cleanup(); }
 });

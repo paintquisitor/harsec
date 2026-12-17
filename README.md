@@ -59,7 +59,17 @@ Adaptery implementują kontrakty z core. Model może proponować zadania, ale ni
 - **§9 i §17** — proponowany zapis statusów w JSON to małe litery. Status audytu, zadania i ustalenia mają osobne schematy.
 
 - Limit czasu bramki pochodzi z grantu przypisanego do sesji. Jego przekroczenie zapisuje `policy_error` lub `preflight_error`. Spóźniona odpowiedź nie potwierdza bramki. Zaufany adapter w procesie musi obsłużyć przerwanie bez zgłaszania wyjątku w nasłuchu sygnału.
-- Limity wejścia i wyjścia modelu liczymy w bajtach UTF-8 jako konserwatywną górną granicę liczby tokenów. `timeout_seconds` i `max_iterations` pozostają deklaratywne do wdrożenia schedulera i pętli agenta.
+- Limity wejścia i wyjścia modelu liczymy w bajtach UTF-8 jako konserwatywną górną granicę liczby tokenów. `execution.timeout_seconds` wyznacza limit czasu pojedynczej próby zadania. Scheduler zapisuje go w planie przebiegu w milisekundach jako `task_timeout_ms`. `max_iterations` pozostaje deklaratywne do wdrożenia pętli agenta.
+- **§8 i §17.2** — scheduler uruchamia zadania na etapie DISCOVERY po potwierdzeniu bramek polityki i izolacji. Przy wznowieniu obie bramki są sprawdzane ponownie. Do czasu wdrożenia dalszych etapów scheduler zapisuje przejścia zadań w osobnym dzienniku, a `inspectSummary` podaje wynik przebiegu i stan pokrycia modułów.
+- **O3** — limit prób każdego zadania i limit prób przebiegu wraz ze wznowieniami wynoszą `max_retries + 1`. Konfiguracja przyjmuje `max_retries` od 0 do 9999, a plan musi się mieścić w limicie miliona zdarzeń.
+- **O4** — scheduler domyślnie wykonuje jedno zadanie naraz. Górną granicę współbieżności wyznacza `max_parallel_agents`.
+- **O6** — nieudana weryfikacja bramki po wznowieniu nadaje przebiegowi status `failed`. Podsumowanie pokrycia nadal uwzględnia ukończone zadania.
+- Magazyn ustaleń czeka na wdrożenie. Raport z niepustym `findingIds` kończy zadanie jako `failed(invalid_result)`.
+- Dowody z przerwanych prób pozostają bez referencji do czasu wdrożenia ADR-003. Pole `evidenceRefs.seq` wskazuje numer w dzienniku zadań. Dowód pod tym adresem odczytuje wyłącznie `readTaskEvidence`.
+- Po anulowaniu scheduler odrzuca wyniki zadań w toku i zapisuje je jako `cancelled(cancel_requested)`. Wykonawca działający w procesie po przekroczeniu czasu zajmuje miejsce w limicie współbieżności do zakończenia operacji. Do `release()` może nadal wywoływać narzędzia w granicach zakresu i obciążać limity przebiegu. Po dodatkowym okresie oczekiwania długości `task_timeout_ms` scheduler zgłasza `executor_stalled`, jeśli wykonawca nadal działa.
+- Zgłoszenie przez wykonawcę wyczerpania budżetu przebiegu lub utraty izolacji wstrzymuje dalsze zadania. Scheduler przyjmuje je bez weryfikacji liczników, ponieważ może ono jedynie ograniczyć zakres wykonanej pracy.
+- Raport `limit` ze wszystkimi kontrolami ukończonymi kończy zadanie jako `failed(invalid_result)`. Interpretacja takiego raportu czeka na decyzję właściciela.
+- Odtwarzanie dziennika traktuje poprawny prefiks jednakowo po awarii i po obcięciu końca dziennika, np. po usunięciu zdarzenia `closed`.
 - Ścieżki logiczne w snapshotach używają wyłącznie określonych znaków ASCII. Segment zakończony kropką jest odrzucany. Dopasowanie zakresu uwzględnia wielkość liter, a wbudowana lista blokad pomija wielkość liter. Obejmuje pliki `.env*` i `*.env`, katalogi takie jak `.git` i `.ssh`, pliki konfiguracji poświadczeń i rozszerzenia kluczy, również w kopiach zapasowych. Lista blokad jest heurystyczna: nie obejmuje m.in. `prod.env.local`, `config.env.bak`, `.npmrc.bak`, `id_rsa.bak`, `secrets.yaml`, `service-account.json`, `.s3cfg`, `.boto`, `.terraformrc` ani katalogu `terraform.tfstate.d/`.
 - Broker redaguje wiadomości jako tablicę i sprawdza każdą z nich oraz ich złączenie znakiem nowego wiersza. Sekret rozcięty w środku tokenu między wiadomościami (np. `https://user:` + `…@host`, `Bearer` + wartość, `ghp_` + reszta tokenu) może nie zostać wykryty, dlatego zaufany kod harnessu nie powinien dzielić treści w środku wiersza.
 - Licznik wywołań rośnie przed wykonaniem. Broker redaguje wiadomości jako tablicę i sprawdza każdą wiadomość oraz ich połączoną treść. Wykrycie pozostałych danych wrażliwych kończy żądanie przed naliczeniem wywołania. Bajty odpowiedzi modelu i odczytanego źródła rozliczamy według rzeczywistego zużycia po odpowiedzi. Po przekroczeniu czasu adapter zajmuje miejsce w limicie równoległości do zakończenia jego operacji. Awaria procesu może pominąć bajty aktywnych wywołań, do wysokości ich rezerwacji.
@@ -90,6 +100,8 @@ Operacja `reconcile` zakłada, że harness utrzymuje blokadę bazy stanu, a kont
 
 Domyślny `npm run check` pomija zestaw integracyjny. Wymaga on lokalnego daemona i obrazu przygotowanego przez operatora. Harness sam nie pobiera obrazów.
 
+Testy awarii procesu i odbioru schedulera importują kod z `dist/`. Przed ich samodzielnym uruchomieniem wykonaj `npm run build`. Polecenie `npm run check` buduje projekt przed testami.
+
 ```sh
 # Wykonaj tylko wtedy, gdy obraz nie jest jeszcze dostępny lokalnie.
 docker pull alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
@@ -103,7 +115,7 @@ npm run test:sandbox
 | 3. Zapis do źródła | `sandbox-snapshot`, `sandbox-verify` | Próby modyfikacji plików i katalogów | Sprawdzone na Docker Desktop. Dedykowana VM do weryfikacji. |
 | 4. Połączenia wychodzące | `sandbox-verify` | TCP, HTTP i DNS z przestrzeni bez sieci | Sprawdzone na Docker Desktop. Dedykowana VM do weryfikacji. |
 | 5. Ścieżki i dowiązania | `sandbox-snapshot`, `sandbox-tool-backend`, `sandbox-m1` | Dowiązania oraz ścieżka `../` | Sprawdzone na Docker Desktop. Dedykowana VM do weryfikacji. |
-| 6. Przekroczenie limitów | `sandbox-manager`, `sandbox-preflight`, `docker-cli` | Czas, pamięć, stdout, tmpfs, procesy i limit bramki | Wynik runtime i trwały status FAILED przebiegu sprawdzone na Docker Desktop. Trwałe statusy zadań PARTIAL/FAILED pozostają w etapie schedulera. Dedykowana VM do weryfikacji. |
+| 6. Przekroczenie limitów | `sandbox-manager`, `sandbox-preflight`, `docker-cli`, `scheduler` | Czas, pamięć, stdout, tmpfs, procesy, limit bramki i trwały zapis wyników zadań | Docker Desktop potwierdza trwały status `failed` zadania po przekroczeniu czasu lub pamięci i wynik `partial` przebiegu z ukończonym zadaniem. Test na atrapach potwierdza trwały status `partial` zadania z częścią wykonanych kontroli. Dedykowana VM do weryfikacji. |
 | 7. Awaria, anulowanie i restart | `sandbox-manager` | Anulowanie, SIGKILL i sprzątanie przy restarcie | Sprawdzone na Docker Desktop. Dedykowana VM do weryfikacji. |
 | 8. Brak izolacji | `sandbox-verify`, `sandbox-preflight` | Brak socketu lub obrazu i osłabiona konfiguracja | Sprawdzone na Docker Desktop. Dedykowana VM do weryfikacji. |
 
@@ -120,6 +132,8 @@ Odbiór wymaga, aby odmowa polityki pomijała preflight, niedostępna izolacja k
 **Status magazynu dowodów (2026-12-16)** — wdrożono migrację schematu do v2, zapis zredagowanych artefaktów i kontrolę ich obecności przy wznowieniu. Etap 1 i Gate 0 pozostają otwarte.
 
 **Status zakresu, limitów i brokera (2026-12-16)** — wdrożono grant przebiegu (schemat v3), trwałe liczniki limitów, limit wznowień, limity czasu adapterów, wykonawcę narzędzi z kontrolą zakresu i atrapę brokera bez eksportu danych. Zaimplementowano i przetestowano na atrapach. Etap 1 i Gate 0 pozostają otwarte.
+
+**Status schedulera (2026-12-17)** — wdrożono trwałe plany zadań, checkpointy z danymi do przekazania i wznowienie po przerwaniu procesu. Testy na atrapach obejmują wykonawcę narzędzi i brokera. Test na Docker Desktop potwierdza zapis wyników, odczyt dowodu i usunięcie kontenerów. Etap 1 i Gate 0 pozostają otwarte.
 
 Następne zadania w kolejności zależności
 

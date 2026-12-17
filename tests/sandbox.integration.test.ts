@@ -6,7 +6,9 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { driveToDiscovery } from "../src/core/run-to-discovery.js";
+import { runScheduler } from "../src/core/scheduler.js";
 import { createToolExecutor } from "../src/core/tools.js";
+import { openEvidenceStore } from "../src/evidence/evidence-store.js";
 import { createDockerCliRuntime } from "../src/sandbox/docker-cli.js";
 import { SandboxError } from "../src/sandbox/errors.js";
 import {
@@ -18,9 +20,12 @@ import { verifyInspect } from "../src/sandbox/probe.js";
 import { containerIdSchema, type ContainerRuntime } from "../src/sandbox/runtime.js";
 import { sha256, type StagedSnapshot } from "../src/sandbox/snapshot.js";
 import { buildContainerSpec, DEFAULT_SANDBOX_LIMITS, dockerCreateArgs, LABEL, PROBE_IMAGE } from "../src/sandbox/spec.js";
+import { createSandboxTaskExecutor } from "../src/sandbox/task-executor.js";
 import { createSnapshotToolBackend } from "../src/sandbox/tool-backend.js";
+import { createSessionManager } from "../src/sessions/session-manager.js";
 import { systemTimer } from "../src/sessions/system-timer.js";
 import { testGrant } from "./helpers/grant.js";
+import { spec } from "./helpers/plan.js";
 import { snapshotFixture, syntheticSource } from "./helpers/snapshot.js";
 import { openFileStore, testManager } from "./helpers/store.js";
 
@@ -34,6 +39,7 @@ function shell(script: string): Workload {
   return { entrypoint: "/bin/sh", argv: ["-c", script] };
 }
 const workloads = {
+  ok: { entrypoint: "/bin/echo", argv: ["scheduler ok"] },
   canaries: shell("find / \\( -path /proc -o -path /sys -o -path /dev \\) -prune -o -type f -exec grep -lF 'synthetic canary' {} +; exit 0"),
   env: shell(`set -e
 tr '\\0' '\\n' </proc/1/environ
@@ -142,6 +148,31 @@ describe.skipIf(process.env.SH_SANDBOX_IT !== "1")("Docker sandbox acceptance (Â
     const preflight = createSandboxPreflight({ manager: sandbox, runId: id, snapshot });
     return { sessions, run, preflight };
   }
+
+  it("persists scheduler success, timeout and memory limits and removes the containers", async () => {
+    const runId = "docker-scheduler";
+    const sessions = createSessionManager({ repository, evidence: openEvidenceStore({ root: join(fixture.data, "evidence") }) });
+    const run = sessions.startRun({ runId, snapshotId: snapshot.snapshotId }, testGrant({ maxAttempts: 3, adapterTimeoutMs: 10_000 }));
+    try {
+      const preflight = createSandboxPreflight({ manager, runId, snapshot });
+      expect(await driveToDiscovery(run, { policy, preflight }, systemTimer)).toMatchObject({ stage: "discovery" });
+      const schedule = { taskTimeoutMs: 40_000, maxConcurrentTasks: 1 };
+      const executor = createSandboxTaskExecutor({ manager, snapshot, workloads: {
+        ok: { version: "1" }, sleep: { version: "1" }, oom: { version: "1" },
+      }, limits, schedule });
+      const plan = ["ok", "sleep", "oom"].map((workload, priority) =>
+        spec(workload, { executor: "sandbox", workload, priority, checks: ["execute"] }));
+      expect(await runScheduler({ run, executor, timer: systemTimer }, { plan, options: schedule }))
+        .toMatchObject({ kind: "closed", outcome: "partial" });
+      expect(sessions.inspectTasks(runId).tasks).toMatchObject([
+        { status: "succeeded" }, { status: "failed", reason: "timeout" }, { status: "failed", reason: "resource_limit" },
+      ]);
+      const ref = repository.loadTaskLedger(runId)?.checkpoints[0]?.handoff.evidenceRefs[0];
+      expect(ref).toBeDefined();
+      expect(sessions.readTaskEvidence({ runId, seq: ref!.seq, ordinal: ref!.ordinal }).content).toBe("scheduler ok\n");
+      expect(await runtime.list(LABEL.instance, instanceId)).toEqual([]);
+    } finally { run.release(); }
+  }, 60_000);
 
   it("verifies the live probe and passes the isolation gate", async () => {
     const { run, preflight } = startRun(fixture.runKey);

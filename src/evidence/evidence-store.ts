@@ -11,6 +11,7 @@ import {
 } from "../core/evidence.js";
 import { checkRedactedText, defaultRedactor, hasCanonicalJsonSecrets, redactJson } from "../core/redaction.js";
 import { attemptSchema, runSessionSchema } from "../core/run-state.js";
+import { taskIdSchema } from "../core/task-ledger.js";
 import { openArtifactFiles } from "./artifact-files.js";
 import { EvidenceError, type EvidenceErrorCode } from "./errors.js";
 
@@ -22,11 +23,12 @@ export interface EvidenceDraft {
   readonly content: string;
 }
 
-export interface EvidenceBinding {
-  readonly runId: string;
-  readonly snapshotId: string;
-  readonly attempt: number;
-}
+const runBindingSchema = runSessionSchema.extend({ attempt: attemptSchema });
+const bindingSchema = z.union([
+  runBindingSchema.readonly(),
+  runBindingSchema.extend({ taskId: taskIdSchema, taskAttempt: attemptSchema }).readonly(),
+]);
+export type EvidenceBinding = z.infer<typeof bindingSchema>;
 
 export interface EvidenceStore {
   capture(binding: EvidenceBinding, draft: unknown): EvidenceHandle;
@@ -61,7 +63,6 @@ export function defaultEvidenceRoot(harnessRoot: string): string {
   return join(harnessRoot, ".security-harness", "evidence");
 }
 
-const bindingSchema = runSessionSchema.extend({ attempt: attemptSchema }).readonly();
 const draftSchema = z.strictObject({
   kind: evidenceKindSchema, source: evidenceSourceSchema, tool: evidenceToolSchema,
   mediaType: evidenceMediaTypeSchema, content: z.string(),

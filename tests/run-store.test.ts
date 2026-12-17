@@ -11,7 +11,7 @@ import {
 } from "../src/core/run-state.js";
 import { StoreError, toStoreError } from "../src/database/errors.js";
 import { defaultStatePath, type AppendRequest } from "../src/database/run-repository.js";
-import { runCheckpoints, runEvents, runEvidence, runGrants, runs, runUsage } from "../src/database/schema.js";
+import { runCheckpoints, runEvents, runEvidence, runGrants, runs, runTasks, runUsage, SCHEMA_VERSION, taskCheckpoints, taskEvents, taskEvidence, taskPlans } from "../src/database/schema.js";
 import { testGrant } from "./helpers/grant.js";
 import { openFileStore, openTestStore, tamper, testDirectory } from "./helpers/store.js";
 
@@ -117,7 +117,7 @@ it("rejects a junk file with a closed corruption error", () => {
 
 it.each([
   ["PRAGMA application_id = 42", "store_schema_unsupported"],
-  ["PRAGMA user_version = 4", "store_schema_unsupported"],
+  [`PRAGMA user_version = ${SCHEMA_VERSION + 1}`, "store_schema_unsupported"],
   ["CREATE TABLE extra (name TEXT) STRICT", "store_schema_mismatch"],
   ["ANALYZE", "store_schema_mismatch"],
   ["DROP TRIGGER run_events_no_update", "store_schema_mismatch"],
@@ -199,7 +199,7 @@ it("matches Drizzle columns to SQLite and enforces append-only rows and run iden
   const client = new DatabaseSync(":memory:");
   const store = openTestStore(() => client);
   try {
-    for (const table of [runs, runEvents, runCheckpoints, runEvidence, runGrants, runUsage]) {
+    for (const table of [runs, runEvents, runCheckpoints, runEvidence, runGrants, runUsage, taskEvents, taskPlans, runTasks, taskCheckpoints, taskEvidence]) {
       const { name, columns, primaryKeys } = getTableConfig(table);
       const rows = client.prepare(`PRAGMA table_xinfo(${name})`).all();
       expect(columns.map((column) => ({
