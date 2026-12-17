@@ -6,6 +6,8 @@ export type ContainerId = z.infer<typeof containerIdSchema>;
 export const daemonInfoSchema = z.object({
   OSType: z.string(), OperatingSystem: z.string(), SecurityOptions: z.array(z.string()),
   CgroupVersion: z.string(), DefaultRuntime: z.string(),
+  Driver: z.string(), DriverStatus: z.array(z.tuple([z.string(), z.string()])),
+  CgroupDriver: z.string(), Warnings: z.array(z.string()).nullable(),
 });
 export type DaemonInfo = Omit<z.infer<typeof daemonInfoSchema>, "SecurityOptions"> & {
   readonly SecurityOptions: readonly string[];

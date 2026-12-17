@@ -3,17 +3,17 @@ import { mkdtempSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { createDockerCliRuntime } from "../../dist/sandbox/docker-cli.js";
-import { removeStaged, stageSnapshot } from "../../dist/sandbox/host-files.js";
+import { backendExpectation, removeStaged, stageSnapshot } from "../../dist/sandbox/host-files.js";
 import { createSandboxManager } from "../../dist/sandbox/manager.js";
 import { DEFAULT_SANDBOX_LIMITS, LABEL, PROBE_IMAGE } from "../../dist/sandbox/spec.js";
 import { systemTimer } from "../../dist/sessions/system-timer.js";
 
-const [binary, socket, configDir, instanceId, runId, harnessDataDir, commit] = process.argv.slice(2);
+const [binary, socket, configDir, instanceId, runId, harnessDataDir, commit, backendName] = process.argv.slice(2);
 const runtime = createDockerCliRuntime({
   binary, socket, configDir, timer: systemTimer, cliTimeoutMs: DEFAULT_SANDBOX_LIMITS.cliTimeoutMs,
 });
 const manager = createSandboxManager({
-  runtime, instanceId, image: PROBE_IMAGE, timer: systemTimer, allowDockerDesktop: true,
+  runtime, instanceId, image: PROBE_IMAGE, timer: systemTimer, backend: backendExpectation(backendName),
   limits: { ...DEFAULT_SANDBOX_LIMITS, taskTimeoutMs: 5000 },
   newSandboxId: () => randomBytes(16).toString("hex"),
   workloads: { sleep: { entrypoint: "/bin/sh", argv: ["-c", "sleep 60"] } },

@@ -133,6 +133,21 @@ it("reports closed errors without CLI output or paths", async () => {
   }
 });
 
+it.each([
+  ["missing Warnings", { Warnings: undefined }],
+  ["null DriverStatus", { DriverStatus: null }],
+  ["a three-element DriverStatus tuple", { DriverStatus: [["driver-type", "io.containerd.snapshotter.v1", "extra"]] }],
+  ["missing CgroupDriver", { CgroupDriver: undefined }],
+] as const)("rejects Docker info with %s", async (_label, fields) => {
+  const info = JSON.stringify({ ...desktopInfo, ...fields });
+  const fixture = await fakeDocker(`console.log(${JSON.stringify(info)});`);
+  try {
+    await expect(fixture.runtime.info()).rejects.toMatchObject({ code: "runtime_error" });
+  } finally {
+    fixture.cleanup();
+  }
+});
+
 it("rejects unsafe binaries, sockets, and populated config directories", async () => {
   const fixture = await fakeDocker("");
   try {

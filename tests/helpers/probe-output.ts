@@ -1,9 +1,22 @@
+import { BACKEND_PROFILES, type BackendExpectation, type BackendProfile } from "../../src/sandbox/backend-profile.js";
 import { sandboxUlimits, tmpfsOptions, type ContainerSpec } from "../../src/sandbox/spec.js";
-import type { ContainerInspect } from "../../src/sandbox/runtime.js";
+import type { ContainerInspect, DaemonInfo } from "../../src/sandbox/runtime.js";
 
-export const desktopInfo = {
+export const desktopBackend: BackendExpectation = {
+  profile: BACKEND_PROFILES["docker-desktop-dev"], hostUid: 501, hostGid: 20,
+};
+export const rootlessBackend: BackendExpectation = {
+  profile: BACKEND_PROFILES["rootless-linux"], hostUid: 1500, hostGid: 1500,
+};
+
+export const desktopInfo: DaemonInfo = {
   OSType: "linux", OperatingSystem: "Docker Desktop", SecurityOptions: ["name=seccomp,profile=builtin", "name=cgroupns"],
-  CgroupVersion: "2", DefaultRuntime: "runc",
+  CgroupVersion: "2", CgroupDriver: "cgroupfs", DefaultRuntime: "runc",
+  Driver: "overlayfs", DriverStatus: [["driver-type", "io.containerd.snapshotter.v1"]], Warnings: null,
+};
+export const rootlessInfo: DaemonInfo = {
+  ...desktopInfo, OperatingSystem: "Ubuntu 24.04.3 LTS", CgroupDriver: "systemd",
+  SecurityOptions: ["name=seccomp,profile=builtin", "name=rootless", "name=cgroupns"],
 };
 
 export function compliantInspect(spec: ContainerSpec): ContainerInspect {
@@ -37,11 +50,16 @@ export function compliantInspect(spec: ContainerSpec): ContainerInspect {
   };
 }
 
-export function compliantProbeOutput(spec: ContainerSpec, overrides: Record<string, string[]> = {}): Uint8Array {
+export function compliantProbeOutput(
+  spec: ContainerSpec, overrides: Record<string, string[]> = {}, profile: BackendProfile = desktopBackend.profile,
+): Uint8Array {
   const l = spec.limits;
+  const idMap = profile.uidMap === "identity" ? ["0 0 4294967295"] : ["0 1500 1", "1 655360 65536"];
   const tmpfs = (path: string, bytes: number) => `31 30 0:80 / ${path} rw,nosuid,nodev,noexec - tmpfs tmpfs rw,size=${bytes / 1024}k`;
   const sections = {
     id: ["65534", "65534", "65534"],
+    uidmap: idMap,
+    gidmap: idMap,
     status: [
       ...["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"].map((name) => name + ":\t0000000000000000"),
       "NoNewPrivs:\t1", "Seccomp:\t2", "Seccomp_filters:\t1",

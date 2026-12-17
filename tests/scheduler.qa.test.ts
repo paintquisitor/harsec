@@ -16,6 +16,7 @@ import { DEFAULT_SANDBOX_LIMITS, LABEL, PROBE_IMAGE } from "../src/sandbox/spec.
 import { createSandboxTaskExecutor } from "../src/sandbox/task-executor.js";
 import { createSessionManager, type DurableRun } from "../src/sessions/session-manager.js";
 import { systemTimer } from "../src/sessions/system-timer.js";
+import { itBackend } from "./helpers/docker-backend.js";
 import { testGrant } from "./helpers/grant.js";
 import { done, readyRun, spec, taskSchedule, taskSession } from "./helpers/plan.js";
 import { snapshotFixture, syntheticSource } from "./helpers/snapshot.js";
@@ -437,6 +438,7 @@ it("Q10 upgrades a copied v3 DB, preserving every legacy row", async () => {
 });
 
 it.skipIf(process.env.SH_SANDBOX_IT !== "1")("Docker Q3/Q4 persists an output limit and still executes the following workload", async () => {
+  const backend = itBackend();
   const temp = snapshotFixture();
   cleanup.push(temp.cleanup);
   syntheticSource(temp.source);
@@ -452,7 +454,7 @@ it.skipIf(process.env.SH_SANDBOX_IT !== "1")("Docker Q3/Q4 persists an output li
   });
   const makeManager = () => createSandboxManager({
     runtime, instanceId, image: PROBE_IMAGE, timer: systemTimer, limits,
-    newSandboxId: () => randomBytes(16).toString("hex"), allowDockerDesktop: true,
+    newSandboxId: () => randomBytes(16).toString("hex"), backend,
     workloads: {
       bounded: { entrypoint: "/bin/sh", argv: ["-c", "head -c 131072 /dev/zero"] },
       marker: { entrypoint: "/bin/echo", argv: ["synthetic scheduler marker"] },

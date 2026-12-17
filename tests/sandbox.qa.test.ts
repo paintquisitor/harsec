@@ -16,8 +16,9 @@ import type { ContainerInspect, StartResult } from "../src/sandbox/runtime.js";
 import type { StagedSnapshot } from "../src/sandbox/snapshot.js";
 import { buildContainerSpec, DEFAULT_SANDBOX_LIMITS, LABEL, PROBE_IMAGE } from "../src/sandbox/spec.js";
 import { systemTimer } from "../src/sessions/system-timer.js";
+import { itBackend } from "./helpers/docker-backend.js";
 import { fakeRuntime } from "./helpers/fake-runtime.js";
-import { compliantProbeOutput, desktopInfo } from "./helpers/probe-output.js";
+import { compliantProbeOutput, desktopBackend, desktopInfo, rootlessBackend, rootlessInfo } from "./helpers/probe-output.js";
 import { fixtureSpec, instanceId, runId, specInput } from "./helpers/sandbox-spec.js";
 import { snapshotFixture, syntheticSource } from "./helpers/snapshot.js";
 import { deferred, fakeTimer } from "./helpers/timer.js";
@@ -36,8 +37,8 @@ beforeAll(() => {
 afterAll(() => fixture?.cleanup());
 const scan = { entrypoint: "/bin/sh", argv: ["-c", "true"] };
 
-function setup(options: Pick<SandboxManagerOptions, "allowDockerDesktop"> = { allowDockerDesktop: true }) {
-  const fake = fakeRuntime();
+function setup(backend = desktopBackend) {
+  const fake = fakeRuntime(backend);
   const clock = fakeTimer();
   const create = vi.spyOn(fake.runtime, "create");
   const start = vi.spyOn(fake.runtime, "start");
@@ -45,7 +46,7 @@ function setup(options: Pick<SandboxManagerOptions, "allowDockerDesktop"> = { al
   const remove = vi.spyOn(fake.runtime, "remove");
   let next = 0;
   const manager = createSandboxManager({
-    runtime: fake.runtime, instanceId, image: PROBE_IMAGE, timer: clock.timer, ...options,
+    runtime: fake.runtime, instanceId, image: PROBE_IMAGE, timer: clock.timer, backend,
     limits: { ...DEFAULT_SANDBOX_LIMITS, taskTimeoutMs: 100 },
     newSandboxId: () => (++next).toString(16).padStart(32, "0"),
     workloads: { scan },
@@ -109,15 +110,16 @@ describe("X1 missing isolation", () => {
 });
 
 it.each([
-  { name: "Desktop with flag omitted", info: desktopInfo, options: {}, expected: "unavailable" },
-  { name: "Desktop with flag false", info: desktopInfo, options: { allowDockerDesktop: false }, expected: "unavailable" },
-  { name: "Desktop with flag true", info: desktopInfo, options: { allowDockerDesktop: true }, expected: "verified" },
+  { name: "Desktop with its matching profile", info: desktopInfo, backend: desktopBackend, expected: "verified" },
+  { name: "rootless with its matching profile", info: rootlessInfo, backend: rootlessBackend, expected: "verified" },
+  { name: "Desktop with the rootless profile", info: desktopInfo, backend: rootlessBackend, expected: "unavailable" },
+  { name: "rootless with the Desktop profile", info: rootlessInfo, backend: desktopBackend, expected: "unavailable" },
   {
-    name: "plain rootful Linux even with Desktop opt-in", info: { ...desktopInfo, OperatingSystem: "Ubuntu" },
-    options: { allowDockerDesktop: true }, expected: "unavailable",
+    name: "plain rootful Linux with the rootless profile", info: { ...desktopInfo, OperatingSystem: "Ubuntu" },
+    backend: rootlessBackend, expected: "unavailable",
   },
-])("X2 $name is $expected", async ({ info, options, expected }) => {
-  const fake = setup(options);
+])("X2 $name is $expected", async ({ info, backend, expected }) => {
+  const fake = setup(backend);
   fake.setInfo(info);
   await fake.manager.reconcile();
   expect(await fake.manager.preflight(binding)).toMatchObject({ isolation: expected });
@@ -239,6 +241,7 @@ describe.skipIf(process.env.SH_SANDBOX_IT !== "1")("Docker sandbox QA", () => {
     options: SandboxManagerOptions;
     snapshot: StagedSnapshot;
   }) => Promise<void>) {
+    const backend = itBackend();
     const fixture = snapshotFixture();
     try {
       const docker = {
@@ -248,7 +251,7 @@ describe.skipIf(process.env.SH_SANDBOX_IT !== "1")("Docker sandbox QA", () => {
       const runtime = createDockerCliRuntime(docker);
       const options = {
         runtime, instanceId: harnessInstanceId(fixture.data), image: PROBE_IMAGE, timer: systemTimer,
-        newSandboxId: () => randomBytes(16).toString("hex"), allowDockerDesktop: true,
+        newSandboxId: () => randomBytes(16).toString("hex"), backend,
       };
       const image = await runtime.image(PROBE_IMAGE);
       expect(image?.Id).toBe(PROBE_IMAGE.split("@")[1]);
@@ -313,7 +316,7 @@ describe.skipIf(process.env.SH_SANDBOX_IT !== "1")("Docker sandbox QA", () => {
       const child = childProcess.spawn(process.execPath, [
         fileURLToPath(new URL("./fixtures/sandbox-crash-child.mjs", import.meta.url)),
         docker.binary, docker.socket, docker.configDir, options.instanceId, fixture.runKey,
-        fixture.data, snapshot.commit,
+        fixture.data, snapshot.commit, options.backend.profile.name,
       ], { shell: false, env: { PATH: "/usr/bin:/bin" }, stdio: ["ignore", "pipe", "ignore"] });
       const closed = once(child, "close");
       try {

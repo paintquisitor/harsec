@@ -1,0 +1,191 @@
+# Security Harness audit VM (ADR-001). Owner-approved: vz, arm64, no host mounts, rootless Docker.
+# Do NOT add `base:`; templates under template://_default inject a home mount.
+minimumLimaVersion: "2.3.0"          # [PRED] key name; `limactl validate` must accept it
+vmType: vz
+arch: aarch64
+plain: true                          # no guest agent, no dynamic forwards, no built-in containerd, no Rosetta
+
+images:
+- location: "https://cloud-images.ubuntu.com/releases/noble/release-20261213/ubuntu-24.04-server-cloudimg-arm64.img"
+  arch: aarch64
+  digest: "sha256:ea34206e23c020547e9545654f3ac9369bfd6e02b5d29e0686b143a14cbe73a7"
+
+cpus: 4
+memory: "4GiB"
+disk: "15GiB"
+
+mounts: []
+containerd:
+  system: false
+  user: false
+
+portForwards:
+- guestIP: "0.0.0.0"
+  guestIPMustBeZero: false
+  proto: any
+  ignore: true
+
+networkOpts:                         # [PRED] nesting; documented key: networkOpts.hostLoopback (vz, Lima >= 2.3)
+  hostLoopback: false
+
+ssh:
+  localPort: 0
+  loadDotSSHPubKeys: false
+  forwardAgent: false
+  forwardX11: false
+  forwardX11Trusted: false
+
+propagateProxyEnv: false
+upgradePackages: false
+timezone: "UTC"
+nestedVirtualization: false
+video:
+  display: "none"
+audio:
+  device: ""
+vmOpts:
+  vz:
+    rosetta:
+      enabled: false
+      binfmt: false
+
+provision:
+- mode: system
+  script: |
+    #!/bin/bash
+    # Runs on EVERY boot (Lima semantics). Installs are guarded by a versioned marker;
+    # hardening assertions run unconditionally. Any failure aborts (fail closed).
+    set -euo pipefail
+    umask 022
+    export DEBIAN_FRONTEND=noninteractive
+
+    PROVISION_ID="v1-node24.24.0-docker29.10.2-containerd2.4.3"
+    NODE_VERSION="24.24.0"
+    NODE_SHA256="1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31"
+    DOCKER_VERSION="5:29.10.2-1~ubuntu.24.04~noble"
+    CONTAINERD_VERSION="2.4.3-1~ubuntu.24.04~noble"
+    DOCKER_KEY_FPR="9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
+    H_USER="harness"; H_UID=1500; H_SUBID_START=655360; H_SUBID_COUNT=65536
+    STATE=/var/lib/security-harness
+    MARK="$STATE/provision-$PROVISION_ID.done"
+    install -d -m 0755 "$STATE"
+
+    if [ ! -f "$MARK" ]; then
+      # 1. Base packages from the Ubuntu archive (versions recorded as evidence, not pinned).
+      apt-get update
+      apt-get install -y --no-install-recommends \
+        ca-certificates curl gnupg git xz-utils uidmap dbus-user-session systemd-container nftables jq
+      systemctl disable --now unattended-upgrades.service apt-daily.timer apt-daily-upgrade.timer || true
+
+      # 2. Docker apt key, fingerprint-checked before use.
+      tmpkey=$(mktemp)
+      curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o "$tmpkey"
+      fpr=$(gpg --show-keys --with-colons "$tmpkey" | awk -F: '$1=="pub"||$1=="sec"{n++;p=1;next} p&&$1=="fpr"{f=$10;p=0} END{if(n==1)print f}')
+      [ "$fpr" = "$DOCKER_KEY_FPR" ] || { echo "docker key fingerprint mismatch: $fpr" >&2; exit 1; }
+      install -d -m 0755 /etc/apt/keyrings
+      install -m 0644 "$tmpkey" /etc/apt/keyrings/docker.asc; rm -f "$tmpkey"
+      cat >/etc/apt/sources.list.d/docker.sources <<'EOF'
+    Types: deb
+    URIs: https://download.docker.com/linux/ubuntu
+    Suites: noble
+    Components: stable
+    Architectures: arm64
+    Signed-By: /etc/apt/keyrings/docker.asc
+    EOF
+      apt-get update
+
+      # 3. Pinned Docker packages; the rootful daemon must never start, not even once.
+      printf '#!/bin/sh\nexit 101\n' >/usr/sbin/policy-rc.d; chmod 0755 /usr/sbin/policy-rc.d
+      apt-get install -y --no-install-recommends \
+        "docker-ce=$DOCKER_VERSION" "docker-ce-cli=$DOCKER_VERSION" \
+        "docker-ce-rootless-extras=$DOCKER_VERSION" "containerd.io=$CONTAINERD_VERSION"
+      rm -f /usr/sbin/policy-rc.d
+      apt-mark hold docker-ce docker-ce-cli docker-ce-rootless-extras containerd.io
+
+      # 4. Node.js, pinned tarball + sha256.
+      tmpdir=$(mktemp -d)
+      tarball="node-v${NODE_VERSION}-linux-arm64.tar.xz"
+      curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/${tarball}" -o "$tmpdir/$tarball"
+      echo "${NODE_SHA256}  $tmpdir/$tarball" | sha256sum -c -
+      rm -rf "/opt/node-v${NODE_VERSION}-linux-arm64"
+      tar -xJf "$tmpdir/$tarball" -C /opt
+      chown -R root:root "/opt/node-v${NODE_VERSION}-linux-arm64"
+      for b in node npm npx corepack; do
+        ln -sfn "/opt/node-v${NODE_VERSION}-linux-arm64/bin/$b" "/usr/local/bin/$b"
+      done
+      rm -rf "$tmpdir"
+
+      # 5. cgroup v2 delegation for rootless limits (cpu is NOT delegated by default).
+      install -d -m 0755 /etc/systemd/system/user@.service.d
+      printf '[Service]\nDelegate=cpu cpuset io memory pids\n' >/etc/systemd/system/user@.service.d/delegate.conf
+      systemctl daemon-reload
+
+      # 6. Dedicated harness user: no sudo, explicit non-overlapping subordinate ids.
+      if ! id -u "$H_USER" >/dev/null 2>&1; then
+        useradd --create-home --uid "$H_UID" --user-group --shell /bin/bash "$H_USER"
+      fi
+      sed -i "/^$H_USER:/d" /etc/subuid /etc/subgid
+      echo "$H_USER:$H_SUBID_START:$H_SUBID_COUNT" >>/etc/subuid
+      echo "$H_USER:$H_SUBID_START:$H_SUBID_COUNT" >>/etc/subgid
+      chmod 0750 "/home/$H_USER"
+      loginctl enable-linger "$H_USER"
+      for i in $(seq 1 60); do [ -d "/run/user/$H_UID" ] && break; sleep 1; done
+      [ -d "/run/user/$H_UID" ] || { echo "user manager for $H_USER not running" >&2; exit 1; }
+
+      printf 'nf_tables\n' >/etc/modules-load.d/security-harness.conf
+      chmod 0644 /etc/modules-load.d/security-harness.conf
+      modprobe nf_tables
+
+      # 7. Rootless daemon config + install under a real systemd user session (not sudo -iu; D12).
+      install -d -o "$H_USER" -g "$H_USER" -m 0700 "/home/$H_USER/.config" "/home/$H_USER/.config/docker"
+      printf '{\n  "features": { "containerd-snapshotter": true }\n}\n' >"/home/$H_USER/.config/docker/daemon.json"
+      chown "$H_USER:$H_USER" "/home/$H_USER/.config/docker/daemon.json"; chmod 0600 "/home/$H_USER/.config/docker/daemon.json"
+      # [PRED] scriptable pam_systemd-equivalent; fallback: `machinectl shell harness@.host /usr/bin/dockerd-rootless-setuptool.sh install`
+      systemd-run --machine="$H_USER@.host" --user --quiet --wait --pipe --collect \
+        /usr/bin/dockerd-rootless-setuptool.sh install
+      systemd-run --machine="$H_USER@.host" --user --quiet --wait --pipe --collect \
+        /usr/bin/systemctl --user enable --now docker.service
+
+      touch "$MARK"
+    fi
+
+    # ---- Unconditional, every boot: re-assert hardening ----
+    rm -f "$STATE/boot-hardening.ok"
+    systemctl disable --now docker.service docker.socket containerd.service 2>/dev/null || true
+    systemctl mask docker.service docker.socket containerd.service
+    rm -f /var/run/docker.sock /run/docker.sock
+    [ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = "1" ] \
+      || { echo "userns restriction must stay enabled" >&2; exit 1; }
+    cat >/etc/nftables.conf <<'EOF'
+    #!/usr/sbin/nft -f
+    flush ruleset
+    table inet sh_guard {
+      chain output {
+        type filter hook output priority 0; policy accept;
+        oifname "lo" accept comment "guest-local traffic"
+        ip daddr 192.168.5.2 tcp sport 22 ct state established ct direction reply accept comment "replies to Lima SSH"
+        ip daddr 192.168.5.2 meta l4proto { tcp, udp } th dport 53 accept comment "guest DNS via gvproxy"
+        ip daddr 192.168.5.2 udp dport 67 accept comment "DHCP renew"
+        ip daddr 192.168.5.2 counter drop comment "Lima host gateway (Mac 127.0.0.1)"
+        ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10, 169.254.0.0/16, 224.0.0.0/4 } counter drop comment "private, CGNAT, link-local, multicast"
+        meta nfproto ipv6 counter drop comment "no IPv6 egress"
+      }
+    }
+    EOF
+    systemctl enable nftables.service
+    systemctl restart nftables.service
+    touch "$STATE/boot-hardening.ok"
+
+probes:
+- mode: readiness
+  description: "security-harness provisioning finished"
+  script: |
+    #!/bin/bash
+    set -eu
+    for i in $(seq 1 900); do
+      ls /var/lib/security-harness/provision-*.done >/dev/null 2>&1 \
+        && [ -f /var/lib/security-harness/boot-hardening.ok ] && exit 0
+      sleep 2
+    done
+    exit 1
+  hint: "See /var/log/cloud-init-output.log and `limactl shell security-harness sudo journalctl -b`."

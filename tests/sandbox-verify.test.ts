@@ -1,45 +1,109 @@
 import { expect, it } from "vitest";
-import { allPassed, parseProbeOutput, verifyDaemon, verifyInspect, verifyProbe } from "../src/sandbox/probe.js";
-import { containerInspectSchema, type ContainerInspect } from "../src/sandbox/runtime.js";
-import { compliantInspect, compliantProbeOutput, desktopInfo } from "./helpers/probe-output.js";
+import type { BackendProfile } from "../src/sandbox/backend-profile.js";
+import { PROBE_ARGV, allPassed, macClass, parseProbeOutput, verifyDaemon, verifyInspect, verifyProbe } from "../src/sandbox/probe.js";
+import { containerInspectSchema, type ContainerInspect, type DaemonInfo } from "../src/sandbox/runtime.js";
+import { compliantInspect, compliantProbeOutput, desktopBackend, desktopInfo, rootlessBackend, rootlessInfo } from "./helpers/probe-output.js";
 import { fixtureSpec as spec, stageSuffix } from "./helpers/sandbox-spec.js";
 
 const digest = spec.image.split("@")[1]!;
-it("accepts compliant daemon, inspect, and probe results", () => {
-  expect(allPassed(verifyDaemon(desktopInfo, true).checks)).toBe(true);
-  expect(allPassed(verifyInspect(compliantInspect(spec), spec, digest))).toBe(true);
-  expect(allPassed(verifyProbe(parseProbeOutput(compliantProbeOutput(spec)), spec, stageSuffix))).toBe(true);
+const desktop = desktopBackend.profile;
+const rootless = rootlessBackend.profile;
+
+it.each([
+  { backend: desktopBackend, info: desktopInfo },
+  { backend: rootlessBackend, info: { ...rootlessInfo, SecurityOptions: [...rootlessInfo.SecurityOptions].reverse() } },
+])("accepts compliant daemon, inspect, and probe results for $backend.profile.name", ({ backend, info }) => {
+  const { profile } = backend;
+  const report = verifyDaemon(info, profile);
+  expect(report.backend).toBe(profile.name);
+  expect(allPassed(report.checks)).toBe(true);
+  expect(allPassed(verifyInspect(compliantInspect(spec), spec, digest, profile))).toBe(true);
+  const parsed = parseProbeOutput(compliantProbeOutput(spec, {}, profile));
+  expect(allPassed(verifyProbe(parsed, spec, stageSuffix, backend))).toBe(true);
 });
 
 it("parses the daemon's lifecycle variants and still rejects weaker pre-start controls", () => {
   const raw = compliantInspect(spec);
   delete raw.HostConfig.Sysctls;
-  expect(allPassed(verifyInspect(containerInspectSchema.parse(raw), spec, digest))).toBe(true);
+  expect(allPassed(verifyInspect(containerInspectSchema.parse(raw), spec, digest, desktop))).toBe(true);
 
   raw.HostConfig.OomKillDisable = null;
   raw.HostConfig.MaskedPaths = null;
   raw.HostConfig.ReadonlyPaths = null;
-  expect(verifyInspect(containerInspectSchema.parse(raw), spec, digest)).toMatchObject({
+  expect(verifyInspect(containerInspectSchema.parse(raw), spec, digest, desktop)).toMatchObject({
     resources: false, masked_paths: false,
   });
 });
 
 it.each([
-  [desktopInfo, false, "daemon_backend"],
-  [{ ...desktopInfo, OperatingSystem: "Linux" }, true, "daemon_backend"],
-  [{ ...desktopInfo, CgroupVersion: "1" }, true, "daemon_cgroup"],
-  [{ ...desktopInfo, SecurityOptions: ["name=cgroupns"] }, true, "daemon_seccomp"],
-  [{ ...desktopInfo, SecurityOptions: ["name=cgroupns", "name=seccomp,profile=unconfined"] }, true, "daemon_seccomp"],
-] as const)("rejects an unsupported daemon", (info, flag, check) => {
-  expect(verifyDaemon(info, flag).checks[check]).toBe(false);
+  ["Desktop with the rootless profile", desktopInfo, rootless, "daemon_backend"],
+  ["rootless with the Desktop profile", rootlessInfo, desktop, "daemon_backend"],
+  ["rootful Linux with the Desktop profile", { ...desktopInfo, OperatingSystem: "Linux" }, desktop, "daemon_backend"],
+  ["non-Linux daemon", { ...rootlessInfo, OSType: "windows" }, rootless, "daemon_os"],
+  ["cgroup v1", { ...desktopInfo, CgroupVersion: "1" }, desktop, "daemon_cgroup"],
+  ["rootless cgroupfs", { ...rootlessInfo, CgroupDriver: "cgroupfs" }, rootless, "daemon_cgroup"],
+  ["rootless without a cgroup driver", { ...rootlessInfo, CgroupDriver: "none" }, rootless, "daemon_cgroup"],
+  ["Desktop systemd", { ...desktopInfo, CgroupDriver: "systemd" }, desktop, "daemon_cgroup"],
+  ["missing seccomp", { ...desktopInfo, SecurityOptions: ["name=cgroupns"] }, desktop, "daemon_seccomp"],
+  ["unconfined seccomp", { ...desktopInfo, SecurityOptions: ["name=cgroupns", "name=seccomp,profile=unconfined"] }, desktop, "daemon_seccomp"],
+  ["extra AppArmor", { ...rootlessInfo, SecurityOptions: [...rootlessInfo.SecurityOptions, "name=apparmor"] }, rootless, "daemon_security_options"],
+  ["userns-remap", { ...rootlessInfo, SecurityOptions: [...desktopInfo.SecurityOptions, "name=userns"] }, rootless, "daemon_security_options"],
+  ["missing rootless", { ...rootlessInfo, SecurityOptions: desktopInfo.SecurityOptions }, rootless, "daemon_security_options"],
+  ["duplicate option", { ...rootlessInfo, SecurityOptions: ["name=seccomp,profile=builtin", "name=rootless", "name=rootless"] }, rootless, "daemon_security_options"],
+  ["classic storage", { ...rootlessInfo, Driver: "overlay2" }, rootless, "daemon_storage"],
+  ["wrong snapshotter type", { ...rootlessInfo, DriverStatus: [["driver-type", "other"]] }, rootless, "daemon_storage"],
+  ["additional storage status", { ...rootlessInfo, DriverStatus: [...rootlessInfo.DriverStatus, ["extra", "value"]] }, rootless, "daemon_storage"],
+  ["daemon warnings", { ...rootlessInfo, Warnings: ["No cpu limit support"] }, rootless, "daemon_warnings"],
+  ["different runtime", { ...rootlessInfo, DefaultRuntime: "other" }, rootless, "daemon_runtime"],
+] satisfies [string, DaemonInfo, BackendProfile, keyof ReturnType<typeof verifyDaemon>["checks"]][])(
+  "rejects %s", (_name, info, profile, check) => {
+    expect(verifyDaemon(info, profile).checks[check]).toBe(false);
+  },
+);
+
+it.each([
+  ["identity UID map", { uidmap: ["0 0 4294967295"] }],
+  ["host UID 0", { uidmap: ["0 1500 1", "1 0 65536"] }],
+  ["65534 mapping to the harness UID", { uidmap: ["0 1500 1", "65534 1500 1"] }],
+  ["UID map whose subordinate range contains the harness UID", { uidmap: ["0 1500 1", "1 1000 65536"] }],
+  ["UID map whose subordinate range ends at the harness UID", { uidmap: ["0 1500 1", "65533 1499 2"] }],
+  ["malformed UID map", { uidmap: ["0 1500 1", "1 655360 0x10000"] }],
+  ["oversized UID map field", { uidmap: ["0 1500 1", "1 655360 9007199254740992"] }],
+  ["identity GID map", { gidmap: ["0 0 4294967295"] }],
+  ["GID map whose subordinate range starts at the harness GID", { gidmap: ["0 1500 1", "1 1500 65536"] }],
+] satisfies [string, Record<string, string[]>][])("rejects a rootless %s", (_name, overrides) => {
+  const parsed = parseProbeOutput(compliantProbeOutput(spec, overrides, rootless));
+  expect(verifyProbe(parsed, spec, stageSuffix, rootlessBackend).userns).toBe(false);
 });
 
-it.each(["rootless", "userns"])("accepts a Linux %s daemon without Desktop opt-in", (backend) => {
-  const report = verifyDaemon({
-    ...desktopInfo, OperatingSystem: "Linux", SecurityOptions: [...desktopInfo.SecurityOptions, "name=" + backend],
-  });
-  expect(report.backend).toBe(backend);
-  expect(allPassed(report.checks)).toBe(true);
+it("accepts a rootless UID map whose subordinate range ends just before the harness UID", () => {
+  const parsed = parseProbeOutput(compliantProbeOutput(spec, { uidmap: ["0 1500 1", "65533 1498 2"] }, rootless));
+  expect(verifyProbe(parsed, spec, stageSuffix, rootlessBackend).userns).toBe(true);
+});
+
+it("rejects a subordinate ID map under the Desktop profile", () => {
+  const parsed = parseProbeOutput(compliantProbeOutput(spec, {}, rootless));
+  expect(verifyProbe(parsed, spec, stageSuffix, desktopBackend).userns).toBe(false);
+});
+
+it.each([
+  ["none", "none"],
+  ["unconfined", "none"],
+  ["rootlesskit (unconfined)", "none"],
+  ["rootlesskit (complain)", "none"],
+  ["rootlesskit (enforce)", "apparmor"],
+  ["system_u:system_r:container_t:s0:c1,c2", "selinux"],
+  ["unknown label", "invalid"],
+] as const)("classifies the MAC label %s as %s", (label, expected) => {
+  const parsed = parseProbeOutput(compliantProbeOutput(spec, { lsm: [label] }, rootless));
+  expect(parsed.lsm).toBe(label);
+  expect(macClass(parsed.lsm)).toBe(expected);
+  expect(verifyProbe(parsed, spec, stageSuffix, rootlessBackend).probe_mac).toBe(expected === "none");
+});
+
+it("rejects a non-empty AppArmor profile in inspect", () => {
+  const inspected = { ...compliantInspect(spec), AppArmorProfile: "docker-default" };
+  expect(verifyInspect(inspected, spec, digest, rootless).apparmor_profile).toBe(false);
 });
 
 type Host = ContainerInspect["HostConfig"];
@@ -63,7 +127,7 @@ it.each([
 ] satisfies [keyof ReturnType<typeof verifyInspect>, Partial<Host>][] )("rejects a weakened %s control", (check, change) => {
   const inspected = compliantInspect(spec);
   Object.assign(inspected.HostConfig, change);
-  expect(verifyInspect(inspected, spec, digest)[check]).toBe(false);
+  expect(verifyInspect(inspected, spec, digest, desktop)[check]).toBe(false);
 });
 
 it("rejects a mismatched image, environment, labels and top-level mounts", () => {
@@ -72,7 +136,7 @@ it("rejects a mismatched image, environment, labels and top-level mounts", () =>
   inspected.Config.Env?.push("OPENAI_API_KEY=canary");
   inspected.Config.Labels.extra = "canary";
   inspected.Mounts.push({ ...inspected.Mounts[0]! });
-  expect(verifyInspect(inspected, spec, digest)).toMatchObject({ image: false, env: false, labels: false, volumes: false });
+  expect(verifyInspect(inspected, spec, digest, desktop)).toMatchObject({ image: false, env: false, labels: false, volumes: false });
 });
 
 it.each([
@@ -81,7 +145,14 @@ it.each([
 ] as const)("rejects an unsafe inspect %s", (check, config) => {
   const inspected = compliantInspect(spec);
   Object.assign(inspected.Config, config);
-  expect(verifyInspect(inspected, spec, digest)[check]).toBe(false);
+  expect(verifyInspect(inspected, spec, digest, desktop)[check]).toBe(false);
+});
+
+const hostPaths = ["/run/user", "/mnt/lima-cidata", "/run/containerd", "/var/lib/docker", "/var/lib/containerd"];
+
+it.each(hostPaths)("checks for %s in the probe's host paths section", (path) => {
+  const pathsCommand = PROBE_ARGV[1]?.split("\n").find((line) => line.startsWith("echo @@paths;"));
+  expect(pathsCommand?.split(/[\s;]+/)).toContain(path);
 });
 
 const output = Buffer.from(compliantProbeOutput(spec)).toString();
@@ -93,6 +164,7 @@ it.each([
   ["pid_namespace", "@@pid\n1", "@@pid\n7"],
   ["probe_env", "HOME=/", "SSH_AUTH_SOCK=canary"], ["probe_env", "HOME=/", "ANTHROPIC_API_KEY=canary"],
   ["host_paths", "@@paths\n", "@@paths\npresent /var/run/docker.sock\n"],
+  ...hostPaths.map((path) => ["host_paths", "@@paths\n", `@@paths\npresent ${path}\n`] as const),
   ["mount_set", "@@cgroup\n", "99 30 0:77 / /var/run/docker.sock ro - ext4 dev ro\n@@cgroup\n"],
   ["mount_set", "@@cgroup\n", "99 30 0:77 / /host ro - ext4 dev ro\n@@cgroup\n"],
   ["mount_set", "/sys ro - sysfs", "/sys rw - sysfs"],
@@ -113,13 +185,13 @@ it.each([
   ["shm", "size=1024k", "size=65536k"],
   ["rlimits", "Max open files     256   256", "Max open files     unlimited   unlimited"],
 ] as const)("rejects a weakened probe %s control", (check, from, to) => {
-  expect(verifyProbe(parseProbeOutput(Buffer.from(output.replace(from, to))), spec, stageSuffix)[check]).toBe(false);
+  expect(verifyProbe(parseProbeOutput(Buffer.from(output.replace(from, to))), spec, stageSuffix, desktopBackend)[check]).toBe(false);
 });
 
 it("rejects the probe when system path masks and read-only mounts are absent", () => {
   const parsed = parseProbeOutput(Buffer.from(output.split("\n")
     .filter((line) => !/ \/(?:proc\/|sys\/firmware )/.test(line)).join("\n")));
-  expect(verifyProbe(parsed, spec, stageSuffix).mount_set).toBe(false);
+  expect(verifyProbe(parsed, spec, stageSuffix, desktopBackend).mount_set).toBe(false);
 });
 
 it.each([

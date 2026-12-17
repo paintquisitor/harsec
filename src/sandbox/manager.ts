@@ -1,8 +1,9 @@
 import { callWithDeadline, type Timer } from "../core/deadline.js";
+import { BACKEND_PROFILES, type BackendExpectation } from "./backend-profile.js";
 import { SandboxError } from "./errors.js";
 import { isStagedSnapshot } from "./host-files.js";
 import {
-  MAX_PROBE_STDOUT, PROBE_ARGV, allPassed, parseProbeOutput, verifyDaemon, verifyInspect, verifyProbe,
+  MAX_PROBE_STDOUT, PROBE_ARGV, allPassed, macClass, parseProbeOutput, verifyDaemon, verifyInspect, verifyProbe,
   type PreflightCheck, type PreflightReport,
 } from "./probe.js";
 import type { ContainerId, ContainerRuntime, StartResult } from "./runtime.js";
@@ -23,7 +24,7 @@ export interface SandboxManagerOptions {
   readonly timer: Timer;
   readonly newSandboxId: () => string;
   readonly workloads?: Readonly<Record<string, Workload>>;
-  readonly allowDockerDesktop?: boolean;
+  readonly backend: BackendExpectation;
 }
 
 export type SandboxFailure =
@@ -48,7 +49,14 @@ function failed(reason: SandboxFailure): SandboxTaskOutcome {
 }
 
 export function createSandboxManager(options: SandboxManagerOptions): SandboxManager {
-  const { runtime, instanceId, image, timer, newSandboxId, allowDockerDesktop } = options;
+  const { runtime, instanceId, image, timer, newSandboxId } = options;
+  const { profile, hostUid, hostGid } = options.backend ?? {};
+  if (!profile || !Object.hasOwn(BACKEND_PROFILES, profile.name) || profile !== BACKEND_PROFILES[profile.name] ||
+      hostUid === undefined || !Number.isSafeInteger(hostUid) || hostUid < 0 ||
+      hostGid === undefined || !Number.isSafeInteger(hostGid) || hostGid < 0) {
+    throw new SandboxError("runtime_error");
+  }
+  const backend: BackendExpectation = { profile, hostUid, hostGid };
   const parsedLimits = sandboxLimitsSchema.safeParse(options.limits ?? DEFAULT_SANDBOX_LIMITS);
   if (!parsedLimits.success || !hexIdSchema.safeParse(instanceId).success || !pinnedImageSchema.safeParse(image).success) {
     throw new SandboxError("runtime_error");
@@ -152,10 +160,10 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           image, limits, snapshotTree: snapshot.tree, entrypoint: workload.entrypoint, argv: workload.argv,
         });
         if (signal.aborted) return failed("cancelled");
-        const daemon = verifyDaemon(await runtime.info(signal), allowDockerDesktop);
+        const daemon = verifyDaemon(await runtime.info(signal), profile);
         if (report) {
+          // backend is the profile the daemon was checked against, and isolation tells whether it matched.
           report.backend = daemon.backend;
-          report.mac = daemon.mac;
           Object.assign(report.checks, daemon.checks);
         }
         if (!allPassed(daemon.checks)) return failed("isolation_unverified");
@@ -172,7 +180,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         id = await runtime.create(spec, signal);
         if (signal.aborted) return failed("cancelled");
         const inspected = await runtime.inspect(id, signal);
-        const checks = verifyInspect(inspected, spec, digest);
+        const checks = verifyInspect(inspected, spec, digest, profile);
         if (report) Object.assign(report.checks, checks);
         if (!allPassed(checks) || inspected.State.Status !== "created") return failed("isolation_unverified");
         if (signal.aborted || poisoned) return failed(signal.aborted ? "cancelled" : "runtime_error");
@@ -195,7 +203,8 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
           operation.report.checks.probe_parsed = false;
           const parsed = parseProbeOutput(started.stdout);
           operation.report.checks.probe_parsed = true;
-          const probe = verifyProbe(parsed, spec, snapshot.stageSuffix);
+          operation.report.mac = macClass(parsed.lsm);
+          const probe = verifyProbe(parsed, spec, snapshot.stageSuffix, backend);
           Object.assign(operation.report.checks, probe);
           if (!allPassed(probe)) return failed("isolation_unverified");
         }

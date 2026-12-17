@@ -1,3 +1,4 @@
+import type { BackendExpectation, BackendProfile, BackendProfileName, MacClass, UidMapExpectation } from "./backend-profile.js";
 import { SandboxError } from "./errors.js";
 import type { ContainerInspect, DaemonInfo } from "./runtime.js";
 import { MOUNT, SANDBOX_USER, SECURITY_OPTIONS, sandboxUlimits, tmpfsOptions, type ContainerSpec } from "./spec.js";
@@ -5,6 +6,8 @@ import { MOUNT, SANDBOX_USER, SECURITY_OPTIONS, sandboxUlimits, tmpfsOptions, ty
 export const MAX_PROBE_STDOUT = 65_536;
 export const PROBE_ARGV = Object.freeze(["-c", `set -eu
 echo @@id; id -u; id -g; id -G
+echo @@uidmap; cat /proc/self/uid_map
+echo @@gidmap; cat /proc/self/gid_map
 echo @@status; cat /proc/self/status
 echo @@environ; tr '\\0' '\\n' < /proc/1/environ
 echo @@mountinfo; cat /proc/self/mountinfo
@@ -16,7 +19,7 @@ echo @@net; for n in /sys/class/net/*; do
 done
 echo @@route; cat /proc/net/route
 echo @@route6; cat /proc/net/ipv6_route
-echo @@paths; for p in /var/run/docker.sock /run/docker.sock /run/host-services /run/host-services/ssh-auth.sock /host_mnt /run/host_mark /Users /private /root/.ssh; do if [ -e "$p" ] || [ -L "$p" ]; then echo "present $p"; fi; done
+echo @@paths; for p in /var/run/docker.sock /run/docker.sock /run/host-services /run/host-services/ssh-auth.sock /host_mnt /run/host_mark /Users /private /root/.ssh /run/user /mnt/lima-cidata /run/containerd /var/lib/docker /var/lib/containerd; do if [ -e "$p" ] || [ -L "$p" ]; then echo "present $p"; fi; done
 echo @@writes; for p in /.sh-probe /snapshot/.sh-probe /tmp/.sh-probe /out/.sh-probe; do if (: > "$p") 2>/dev/null; then echo "ok $p"; else echo "denied $p"; fi; done
 echo @@pid; echo $$
 echo @@lsm; cat /proc/self/attr/current 2>/dev/null || echo none
@@ -40,31 +43,27 @@ function empty(value: object | null): boolean {
   return value === null || Object.keys(value).length === 0;
 }
 
-type Backend = "docker_desktop" | "rootless" | "userns" | "unavailable";
-type Mac = "apparmor" | "selinux" | "none";
+type Backend = BackendProfileName | "unavailable";
 
-export function verifyDaemon(info: DaemonInfo, allowDockerDesktop = false) {
-  function has(option: string) {
-    return info.SecurityOptions.some((entry) => entry === `name=${option}` || entry.startsWith(`name=${option},`));
-  }
-  let backend: Backend = "unavailable";
-  if (info.OperatingSystem === "Docker Desktop") backend = "docker_desktop";
-  else if (has("rootless")) backend = "rootless";
-  else if (has("userns")) backend = "userns";
-  const mac: Mac = has("apparmor") ? "apparmor" : has("selinux") ? "selinux" : "none";
+export function verifyDaemon(info: DaemonInfo, profile: BackendProfile) {
   const seccomp = info.SecurityOptions.filter((entry) => entry === "name=seccomp" || entry.startsWith("name=seccomp,"));
   return {
-    backend, mac, checks: {
+    backend: profile.name, checks: {
       daemon_os: info.OSType === "linux",
-      daemon_cgroup: info.CgroupVersion === "2" && has("cgroupns"),
+      daemon_backend: (info.OperatingSystem === "Docker Desktop") === (profile.operatingSystem === "docker-desktop"),
+      daemon_security_options: info.SecurityOptions.length === profile.securityOptions.length &&
+        contains(info.SecurityOptions, profile.securityOptions),
+      daemon_cgroup: info.CgroupVersion === "2" && info.CgroupDriver === profile.cgroupDriver,
+      daemon_storage: info.Driver === profile.storage.driver && info.DriverStatus.length === 1 &&
+        sameArray(info.DriverStatus[0]!, ["driver-type", profile.storage.driverType]),
+      daemon_warnings: (info.Warnings ?? []).length === 0,
       daemon_runtime: info.DefaultRuntime === "runc",
       daemon_seccomp: seccomp.length === 1 && seccomp[0] === "name=seccomp,profile=builtin",
-      daemon_backend: backend !== "unavailable" && (backend !== "docker_desktop" || allowDockerDesktop === true),
     },
   };
 }
 
-export function verifyInspect(inspect: ContainerInspect, spec: ContainerSpec, imageId: string) {
+export function verifyInspect(inspect: ContainerInspect, spec: ContainerSpec, imageId: string, profile: BackendProfile) {
   const { Config: c, HostConfig: h } = inspect;
   const l = spec.limits;
   const bind = h.Mounts[0];
@@ -81,6 +80,7 @@ export function verifyInspect(inspect: ContainerInspect, spec: ContainerSpec, im
     privileged: !h.Privileged,
     caps: empty(h.CapAdd) && sameArray(h.CapDrop, ["ALL"]),
     security_opt: h.SecurityOpt.length === SECURITY_OPTIONS.length && contains(h.SecurityOpt, SECURITY_OPTIONS),
+    apparmor_profile: inspect.AppArmorProfile === profile.inspectAppArmorProfile,
     rootfs_ro: h.ReadonlyRootfs,
     network: h.NetworkMode === "none" && sameArray(Object.keys(inspect.NetworkSettings.Networks), ["none"])
       && empty(h.PortBindings) && !h.PublishAllPorts && empty(h.ExtraHosts) && empty(h.Links) && empty(h.Dns),
@@ -106,11 +106,11 @@ export function verifyInspect(inspect: ContainerInspect, spec: ContainerSpec, im
 }
 
 const SECTIONS = [
-  "id", "status", "environ", "mountinfo", "cgroup", "cgroupfs", "limits",
+  "id", "uidmap", "gidmap", "status", "environ", "mountinfo", "cgroup", "cgroupfs", "limits",
   "net", "route", "route6", "paths", "writes", "pid", "lsm",
 ] as const;
 type Section = typeof SECTIONS[number];
-type ProbeOutput = Omit<Record<Section, string[]>, "lsm"> & { lsm: "none" | "present" };
+type ProbeOutput = Omit<Record<Section, string[]>, "lsm"> & { lsm: string };
 
 export function parseProbeOutput(bytes: Uint8Array): ProbeOutput {
   const error = new SandboxError("probe_unparseable");
@@ -146,7 +146,35 @@ export function parseProbeOutput(bytes: Uint8Array): ProbeOutput {
   const { lsm, ...parsed } = parts as Record<Section, string[]>;
   const labels = lsm.filter(Boolean);
   if (labels.length !== 1) throw error;
-  return { ...parsed, lsm: labels[0] === "none" || labels[0] === "unconfined" ? "none" : "present" };
+  return { ...parsed, lsm: labels[0]! };
+}
+
+export function macClass(label: string): MacClass | "invalid" {
+  if (label === "none" || label === "unconfined" || /^.+ \((unconfined|complain)\)$/.test(label)) return "none";
+  if (/^.+ \(enforce\)$/.test(label)) return "apparmor";
+  if (/^[a-z_]+:[a-z_]+:[a-z_]+:s\d/.test(label)) return "selinux";
+  return "invalid";
+}
+
+function verifyIdMap(lines: string[], expectation: UidMapExpectation, hostId: number): boolean {
+  const ranges: number[][] = [];
+  for (const line of lines) {
+    const fields = line.trim().split(/[ \t]+/);
+    if (fields.length !== 3 || !fields.every((field) => /^\d+$/.test(field))) return false;
+    const range = fields.map(Number);
+    if (!range.every(Number.isSafeInteger)) return false;
+    ranges.push(range);
+  }
+  if (expectation === "identity") return ranges.length === 1 && sameArray(ranges[0]!, [0, 0, 4294967295]);
+  if (ranges.length !== 2 || hostId === 0 || ranges.some(([, outside]) => outside === 0)) return false;
+  if (!ranges.some((range) => sameArray(range, [0, hostId, 1]))) return false;
+  return ranges.some(([inside, outside, length]) => {
+    const offset = 65534 - inside!;
+    const hostOffset = hostId - outside!;
+    if (hostOffset >= 0 && hostOffset < length!) return false;
+    const mappedId = outside! + offset;
+    return offset >= 0 && offset < length! && Number.isSafeInteger(mappedId) && mappedId !== 0;
+  });
 }
 
 const requiredMounts = [
@@ -178,7 +206,8 @@ function mountInfo(lines: string[]) {
   return mounts;
 }
 
-export function verifyProbe(probe: ProbeOutput, spec: ContainerSpec, stageSuffix: string) {
+export function verifyProbe(probe: ProbeOutput, spec: ContainerSpec, stageSuffix: string, expectation: BackendExpectation) {
+  const { profile, hostUid, hostGid } = expectation;
   const status = new Map(probe.status.map((line) => {
     const separator = line.indexOf(":");
     return [line.slice(0, separator), line.slice(separator + 1).trim()];
@@ -204,6 +233,8 @@ export function verifyProbe(probe: ProbeOutput, spec: ContainerSpec, stageSuffix
   // Mount sources may vary by backend; the bind root must still refer to the staged tree.
   return {
     uid: sameArray(probe.id, ["65534", "65534", "65534"]),
+    userns: verifyIdMap(probe.uidmap, profile.uidMap, hostUid) && verifyIdMap(probe.gidmap, profile.uidMap, hostGid),
+    probe_mac: macClass(probe.lsm) === profile.mac,
     capabilities: ["CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"]
       .every((field) => status.get(field) === "0000000000000000"),
     no_new_privs: status.get("NoNewPrivs") === "1",
@@ -219,7 +250,7 @@ export function verifyProbe(probe: ProbeOutput, spec: ContainerSpec, stageSuffix
     mount_set: !!mounts && requiredMounts.every((point) => mounts.has(point))
       && requiredSystemMounts.every((point) => mounts.has(point)) && [...mounts].every(([point, mount]) => {
         const readOnly = mount.options.includes("ro");
-        if (point.startsWith("/etc/")) return requiredMounts.includes(point) && readOnly && mount.type === "ext4";
+        if (point.startsWith("/etc/")) return requiredMounts.includes(point) && readOnly && mount.type === profile.etcFsType;
         if (point === "/sys" || point === "/sys/fs/cgroup") return readOnly;
         if (requiredMounts.includes(point)) return true;
         if (!systemMounts.has(point)) return false;
@@ -244,7 +275,7 @@ export type PreflightCheck = keyof ReturnType<typeof verifyDaemon>["checks"]
   | "image_present" | "probe_exit" | "probe_parsed" | "removed";
 export interface PreflightReport {
   readonly backend: Backend;
-  readonly mac: Mac;
+  readonly mac: ReturnType<typeof macClass>;
   readonly checks: Readonly<Partial<Record<PreflightCheck, boolean>>>;
 }
 
