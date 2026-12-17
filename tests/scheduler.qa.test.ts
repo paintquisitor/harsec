@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { copyFileSync, readFileSync } from "node:fs";
+import { chmodSync, copyFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it, vi } from "vitest";
@@ -417,6 +417,8 @@ it("Q9 persists cancellation before both active executors receive abort", async 
 it("Q10 upgrades a copied v3 DB, preserving every legacy row", async () => {
   const { path } = fileFixture();
   copyFileSync(new URL("./fixtures/state-v3.db", import.meta.url), path);
+  // A git checkout leaves the fixture group-readable; the store only opens owner-only files.
+  chmodSync(path, 0o600);
   const tables = ["runs", "run_events", "run_checkpoints", "run_evidence", "run_grants", "run_usage"];
   const before = tables.map((table) => readSql(path, `SELECT * FROM ${table} ORDER BY run_id`));
   expect(readSql(path, "PRAGMA user_version")).toEqual([{ user_version: 3 }]);
