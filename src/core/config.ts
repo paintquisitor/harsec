@@ -1,6 +1,7 @@
 import { parseDocument } from "yaml";
 import { z } from "zod";
 import { mockPolicy } from "../permissions/policy.js";
+import { taskScheduleSchema, type TaskSchedule } from "./task-ledger.js";
 import { createRunGrant, runLimitsSchema, type HarnessTool, type RunGrant } from "./scope.js";
 
 const limits = runLimitsSchema.unwrap().shape;
@@ -12,7 +13,7 @@ const config = z.strictObject({
     max_retries: z.int().min(0).max(9999),
     max_iterations: z.int().positive(),
     max_budget_usd: z.literal(0),
-    timeout_seconds: z.int().positive(),
+    timeout_seconds: z.int().min(1).max(2_147_483),
     adapter_timeout_seconds: z.int().min(1).max(2_147_483),
     max_model_calls: limits.maxModelCalls,
     max_model_request_bytes: limits.maxModelRequestBytes,
@@ -53,4 +54,11 @@ export function grantFromConfig(
       maxSourceBytes: execution.max_source_bytes,
     },
   });
+}
+
+export function scheduleFromConfig(config: HarnessConfig, { maxConcurrentTasks = 1 } = {}): TaskSchedule {
+  const { execution } = config;
+  return taskScheduleSchema.unwrap().extend({
+    maxConcurrentTasks: z.int().min(1).max(execution.max_parallel_agents),
+  }).readonly().parse({ maxConcurrentTasks, taskTimeoutMs: execution.timeout_seconds * 1000 });
 }

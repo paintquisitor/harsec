@@ -9,6 +9,7 @@ import { and, asc, eq, exists, isNotNull, isNull } from "drizzle-orm";
 import { drizzle, type NodeSQLiteDatabase } from "drizzle-orm/node-sqlite";
 import { z } from "zod";
 import { EVIDENCE_LIMITS, encodeRedactionRules, evidenceRefSchema, type EvidenceRef } from "../core/evidence.js";
+import type { Handoff } from "../core/handoff.js";
 import { usageCounterSchema, ZERO_USAGE, type RunUsage } from "../core/limits.js";
 import { createRunGrant, encodeScope, type RunGrant } from "../core/scope.js";
 import {
@@ -16,8 +17,11 @@ import {
   runCheckpointSchema, runEventSchema, runSessionSchema, sessionIdSchema,
   type RunCheckpoint, type RunEvent, type RunSession,
 } from "../core/run-state.js";
+import type { TaskEvidenceRef } from "../core/task-journal.js";
+import type { PlannedTask, TaskCheckpoint, TaskEvent, TaskSchedule } from "../core/task-ledger.js";
 import { StoreError, toStoreError } from "./errors.js";
 import { APPLICATION_ID, MIGRATIONS, runCheckpoints, runEvents, runEvidence, runGrants, runs, runUsage, SCHEMA_VERSION } from "./schema.js";
+import { insertTaskStep, loadTaskRows } from "./task-store.js";
 
 export type StoreLocation = { readonly kind: "memory" } | { readonly kind: "file"; readonly path: string };
 
@@ -57,8 +61,30 @@ export interface UsageChargeRequest {
   readonly next: RunUsage;
 }
 
+export interface StoredTaskLedger {
+  readonly schedule?: TaskSchedule;
+  readonly tasks: readonly PlannedTask[];
+  readonly events: readonly TaskEvent[];
+  readonly checkpoints: readonly { readonly checkpoint: TaskCheckpoint; readonly handoff: Handoff }[];
+  readonly evidence: readonly TaskEvidenceRef[];
+}
+
+export interface TaskAppendRequest {
+  readonly runId: string;
+  readonly leaseToken: string;
+  readonly runAttempt: number;
+  readonly runHeadSeq: number;
+  readonly expectedTaskHeadSeq: number;
+  readonly event: TaskEvent;
+  readonly plan?: { readonly schedule: TaskSchedule; readonly tasks: readonly PlannedTask[] };
+  readonly terminal?: { readonly checkpoint: TaskCheckpoint; readonly handoff: Handoff };
+  readonly evidence?: readonly TaskEvidenceRef[];
+}
+
 export interface RunRepository {
   insertRun(session: RunSession, leaseToken: string, grant?: RunGrant): "inserted" | "exists";
+  loadTaskLedger(runId: string): StoredTaskLedger | undefined;
+  appendTaskStep(request: TaskAppendRequest): "appended" | "already_committed" | "lease_lost" | "idempotency_conflict";
   loadRun(runId: string): StoredRun | undefined;
   acquireLease(request: AppendRequest): "acquired" | "lease_held" | "lease_lost" | "grant_mismatch";
   chargeUsage(request: UsageChargeRequest): "charged" | "lease_lost";
@@ -400,6 +426,15 @@ function createRepository(client: DatabaseSync, file: boolean): RunRepository {
         if (grant) insertGrant(tx, { runId, snapshotId }, grant);
         return "inserted";
       });
+    },
+    loadTaskLedger(runId) {
+      return access(() => {
+        const session = db.select({ runId: runs.runId, snapshotId: runs.snapshotId }).from(runs).where(eq(runs.runId, runId)).get();
+        return session && loadTaskRows(db, session, decodeEvidence);
+      });
+    },
+    appendTaskStep(request) {
+      return transaction((tx) => insertTaskStep(tx, request, decodeEvidence));
     },
     loadRun(runId) {
       return access(() => {

@@ -34,3 +34,8 @@ it("exports a single in-process provider factory", () => {
       .map(([, name]) => [path, name]));
   expect(exports).toEqual([["mock-provider.ts", "createMockProvider"]]);
 });
+
+it("keeps handoffs out of scheduling", () => {
+  expect(readFileSync(new URL("core/scheduler.ts", src), "utf8"))
+    .not.toMatch(/\b(?:from\s*|import\s*(?:\(\s*)?)["'][^"']*handoff\.js["']/);
+});
