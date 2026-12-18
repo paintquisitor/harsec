@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 import type { BackendExpectation, BackendProfile, BackendProfileName, MacClass, UidMapExpectation } from "./backend-profile.js";
 import { SandboxError } from "./errors.js";
 import type { ContainerInspect, DaemonInfo } from "./runtime.js";
@@ -252,11 +253,16 @@ export function verifyProbe(probe: ProbeOutput, spec: ContainerSpec, stageSuffix
         const readOnly = mount.options.includes("ro");
         if (point.startsWith("/etc/")) return requiredMounts.includes(point) && readOnly && mount.type === profile.etcFsType;
         if (point === "/sys" || point === "/sys/fs/cgroup") return readOnly;
+        if (point === "/dev") return mount.type === "tmpfs" && mount.root === "/" && mount.options.includes("nosuid");
         if (requiredMounts.includes(point)) return true;
-        if (!systemMounts.has(point)) return false;
+        if (!systemMounts.has(point)) {
+          return profile.deviceBinds.includes(point) && mount.type === "devtmpfs"
+            && mount.root === "/" + posix.basename(point) && mount.options.includes("nosuid");
+        }
         return (mount.type === "proc" && readOnly && mount.root === point.slice("/proc".length))
-          || (mount.type === "tmpfs" && (mount.root === "/null" || (mount.root === "/" && readOnly)))
-          || (mount.type === "devtmpfs" && mount.root === "/null");
+          || (mount.type === "tmpfs" && mount.root === "/" && readOnly)
+          || ((mount.type === "tmpfs" || mount.type === "devtmpfs")
+            && mount.root === "/null" && mount.options.includes("nosuid"));
       }),
     probe_network: probe.route.length === 1 && /^Iface\s+Destination\s+Gateway\s+/.test(probe.route[0] ?? "")
       && probe.route6.every((line) => line.trim().split(/\s+/).at(-1) === "lo")

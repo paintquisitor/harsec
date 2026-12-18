@@ -2,7 +2,10 @@ import { expect, it } from "vitest";
 import type { BackendProfile } from "../src/sandbox/backend-profile.js";
 import { PROBE_ARGV, allPassed, macClass, parseProbeOutput, verifyDaemon, verifyInspect, verifyProbe } from "../src/sandbox/probe.js";
 import { containerInspectSchema, type ContainerInspect, type DaemonInfo } from "../src/sandbox/runtime.js";
-import { compliantInspect, compliantProbeOutput, desktopBackend, desktopInfo, rootlessBackend, rootlessInfo } from "./helpers/probe-output.js";
+import {
+  capturedRootlessMountinfo, capturedRootlessStageSuffix, compliantInspect, compliantProbeOutput,
+  desktopBackend, desktopInfo, rootlessBackend, rootlessInfo,
+} from "./helpers/probe-output.js";
 import { fixtureSpec as spec, stageSuffix } from "./helpers/sandbox-spec.js";
 
 const digest = spec.image.split("@")[1]!;
@@ -192,6 +195,59 @@ it("rejects the probe when system path masks and read-only mounts are absent", (
   const parsed = parseProbeOutput(Buffer.from(output.split("\n")
     .filter((line) => !/ \/(?:proc\/|sys\/firmware )/.test(line)).join("\n")));
   expect(verifyProbe(parsed, spec, stageSuffix, desktopBackend).mount_set).toBe(false);
+});
+
+it.each([
+  { backend: rootlessBackend, allowed: true },
+  { backend: desktopBackend, allowed: false },
+])("checks the captured Lima mount set for $backend.profile.name", ({ backend, allowed }) => {
+  const parsed = parseProbeOutput(compliantProbeOutput(spec, { mountinfo: capturedRootlessMountinfo }, backend.profile));
+  expect(verifyProbe(parsed, spec, capturedRootlessStageSuffix, backend).mount_set).toBe(allowed);
+});
+
+const capturedNullBind = capturedRootlessMountinfo.find((line) => line.includes(" /dev/null "))!;
+
+it.each([
+  ["wrong root", "/null /dev/null", "/sda /dev/null"],
+  ["filesystem root", "/null /dev/null", "/ /dev/null"],
+  ["missing nosuid", "/dev/null rw,nosuid,relatime", "/dev/null rw,relatime"],
+  ["non-devtmpfs type", " - devtmpfs ", " - tmpfs "],
+])("rejects a rootless device bind with %s", (_name, from, to) => {
+  const mountinfo = capturedRootlessMountinfo.map((line) => line === capturedNullBind ? line.replace(from, to) : line);
+  const parsed = parseProbeOutput(compliantProbeOutput(spec, { mountinfo }, rootless));
+  expect(verifyProbe(parsed, spec, capturedRootlessStageSuffix, rootlessBackend).mount_set).toBe(false);
+});
+
+it("rejects an extra /dev/sda bind in the rootless mount set", () => {
+  const mountinfo = [...capturedRootlessMountinfo, capturedNullBind.replace("/null /dev/null", "/sda /dev/sda")];
+  const parsed = parseProbeOutput(compliantProbeOutput(spec, { mountinfo }, rootless));
+  expect(verifyProbe(parsed, spec, capturedRootlessStageSuffix, rootlessBackend).mount_set).toBe(false);
+});
+
+it.each([
+  ["/dev/kmsg bound to /null", null, capturedNullBind.replace("/dev/null", "/dev/kmsg").replace(/^\d+ /, "500 ")],
+  ["a duplicate /dev/null bind", null, capturedNullBind.replace(/^\d+ /, "500 ")],
+  ["/dev/zero bound to /null", "/zero /dev/zero", "/null /dev/zero"],
+  ["/dev with a type other than tmpfs", "/ /dev rw,nosuid - tmpfs", "/ /dev rw,nosuid - devtmpfs"],
+  ["/dev with a root other than /", "/ /dev rw,nosuid", "/null /dev rw,nosuid"],
+  ["/dev without nosuid", "/ /dev rw,nosuid", "/ /dev rw"],
+  ["a /null mask without nosuid", "/null /proc/kcore rw,nosuid,relatime", "/null /proc/kcore rw,relatime"],
+])("rejects %s in the rootless mount set", (_name, from, to) => {
+  const mountinfo = from === null
+    ? [...capturedRootlessMountinfo, to]
+    : capturedRootlessMountinfo.map((line) => line.replace(from, to));
+  const parsed = parseProbeOutput(compliantProbeOutput(spec, { mountinfo }, rootless));
+  expect(verifyProbe(parsed, spec, capturedRootlessStageSuffix, rootlessBackend).mount_set).toBe(false);
+});
+
+it.each([
+  ["ro,relatime", false],
+  ["ro,nosuid,nodev,relatime", true],
+])("checks the captured Lima snapshot mount with %s", (options, allowed) => {
+  const mountinfo = capturedRootlessMountinfo.map((line) =>
+    line.replace(" /snapshot ro,relatime ", ` /snapshot ${options} `));
+  const parsed = parseProbeOutput(compliantProbeOutput(spec, { mountinfo }, rootless));
+  expect(verifyProbe(parsed, spec, capturedRootlessStageSuffix, rootlessBackend).snapshot_ro).toBe(allowed);
 });
 
 it.each([

@@ -97,5 +97,14 @@ printf 'host mounts:\n'
 mounts=$(findmnt -rno TARGET,FSTYPE)
 if grep -E '[[:blank:]](virtiofs|9p|sshfs|fuse(\.[^[:space:]]+)?)$' <<<"$mounts"; then exit 1; fi
 echo no-host-mounts
+printf 'snapshot staging mounts:\n'
+for target in /home /tmp; do
+  if ! options=$(findmnt -no VFS-OPTIONS --mountpoint "$target" | awk 'NR == 1 { print } END { if (NR != 1) exit 1 }') \
+    || [[ ",$options," != *,nosuid,* || ",$options," != *,nodev,* ]]; then
+    echo "$target must have exactly one mount with nosuid,nodev" >&2
+    exit 1
+  fi
+  printf '%s %s\n' "$target" "$options"
+done
 printf 'packages:\n'
 dpkg-query -W uidmap dbus-user-session systemd-container nftables docker-ce docker-ce-cli docker-ce-rootless-extras containerd.io

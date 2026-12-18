@@ -11,6 +11,7 @@ export interface BackendProfile {
   readonly storage: { readonly driver: "overlayfs"; readonly driverType: "io.containerd.snapshotter.v1" };
   readonly uidMap: UidMapExpectation;
   readonly etcFsType: "ext4";
+  readonly deviceBinds: readonly string[];
   readonly mac: MacClass;                          // observed in-container class must equal this
   readonly inspectAppArmorProfile: "";
 }
@@ -21,12 +22,14 @@ export const BACKEND_PROFILES: Readonly<Record<BackendProfileName, BackendProfil
     securityOptions: Object.freeze(["name=seccomp,profile=builtin", "name=cgroupns"]),   // [LOCAL L1]
     cgroupDriver: "cgroupfs", storage: Object.freeze({ driver: "overlayfs", driverType: "io.containerd.snapshotter.v1" }),
     uidMap: "identity", etcFsType: "ext4", mac: "none", inspectAppArmorProfile: "",
+    deviceBinds: Object.freeze([]),
   }),
   "rootless-linux": Object.freeze({
     name: "rootless-linux", auditEligible: true, operatingSystem: "not-docker-desktop",
     securityOptions: Object.freeze(["name=seccomp,profile=builtin", "name=rootless", "name=cgroupns"]), // [DOC D18]
     cgroupDriver: "systemd", storage: Object.freeze({ driver: "overlayfs", driverType: "io.containerd.snapshotter.v1" }),
     uidMap: "rootless-subid", etcFsType: "ext4", mac: "none", inspectAppArmorProfile: "",
+    deviceBinds: Object.freeze(["/dev/full", "/dev/null", "/dev/random", "/dev/tty", "/dev/urandom", "/dev/zero"]),
   }),
 });
 
