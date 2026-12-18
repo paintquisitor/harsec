@@ -24,6 +24,7 @@ import { createSandboxTaskExecutor } from "../src/sandbox/task-executor.js";
 import { createSnapshotToolBackend } from "../src/sandbox/tool-backend.js";
 import { createSessionManager } from "../src/sessions/session-manager.js";
 import { systemTimer } from "../src/sessions/system-timer.js";
+import { itBackend } from "./helpers/docker-backend.js";
 import { testGrant } from "./helpers/grant.js";
 import { spec } from "./helpers/plan.js";
 import { snapshotFixture, syntheticSource } from "./helpers/snapshot.js";
@@ -81,16 +82,18 @@ describe.skipIf(process.env.SH_SANDBOX_IT !== "1")("Docker sandbox acceptance (Â
   let manager: SandboxManager;
   let snapshot: StagedSnapshot;
   let instanceId: string;
+  let backend: ReturnType<typeof itBackend>;
   let docker: Parameters<typeof createDockerCliRuntime>[0];
 
   function makeManager(override: Partial<Parameters<typeof createSandboxManager>[0]> = {}) {
     return createSandboxManager({
-      runtime, instanceId, image, timer: systemTimer, limits, newSandboxId, workloads, allowDockerDesktop: true,
+      runtime, instanceId, image, timer: systemTimer, limits, newSandboxId, workloads, backend,
       ...override,
     });
   }
 
   beforeAll(async () => {
+    backend = itBackend();
     fixture = snapshotFixture();
     repository = openFileStore(join(fixture.data, "state.sqlite"));
     docker = {
@@ -106,6 +109,8 @@ describe.skipIf(process.env.SH_SANDBOX_IT !== "1")("Docker sandbox acceptance (Â
     manager = makeManager();
     await manager.reconcile();
     const report = await manager.preflight(binding("baseline"));
+    if (process.env.SH_SANDBOX_REPORT === "1") console.info(JSON.stringify(report));
+    expect(report.backend).toBe(process.env.SH_SANDBOX_BACKEND);
     expect(report.isolation, JSON.stringify(report)).toBe("verified");
     expect(Object.values(report.checks).every(Boolean)).toBe(true);
   }, 60_000);
@@ -284,7 +289,7 @@ describe.skipIf(process.env.SH_SANDBOX_IT !== "1")("Docker sandbox acceptance (Â
     const child = spawn(process.execPath, [
       fileURLToPath(new URL("./fixtures/sandbox-crash-child.mjs", import.meta.url)),
       docker.binary, docker.socket, docker.configDir, instanceId, fixture.runKey,
-      fixture.data, snapshot.commit,
+      fixture.data, snapshot.commit, backend.profile.name,
     ], { shell: false, env: { PATH: "/usr/bin:/bin" }, stdio: ["ignore", "pipe", "ignore"] });
     const close = once(child, "close");
     const restarted = makeManager();
@@ -374,7 +379,7 @@ describe.skipIf(process.env.SH_SANDBOX_IT !== "1")("Docker sandbox acceptance (Â
       const id = containerIdSchema.parse(created.stdout.trim());
       const inspect = await runtime.inspect(id);
       expect(inspect.State.Status).toBe("created");
-      expect(verifyInspect(inspect, spec, image.split("@")[1]!)[setting]).toBe(false);
+      expect(verifyInspect(inspect, spec, image.split("@")[1]!, backend.profile)[setting]).toBe(false);
     } finally {
       await manager.reconcile();
     }

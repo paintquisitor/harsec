@@ -1,10 +1,11 @@
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { SandboxError } from "../src/sandbox/errors.js";
-import { createSandboxManager } from "../src/sandbox/manager.js";
+import { createSandboxManager, type SandboxManagerOptions } from "../src/sandbox/manager.js";
 import type { StartResult } from "../src/sandbox/runtime.js";
 import type { StagedSnapshot } from "../src/sandbox/snapshot.js";
 import { DEFAULT_SANDBOX_LIMITS, LABEL, PROBE_IMAGE, buildContainerSpec } from "../src/sandbox/spec.js";
 import { fakeRuntime } from "./helpers/fake-runtime.js";
+import { desktopBackend, rootlessBackend } from "./helpers/probe-output.js";
 import { instanceId, runId, specInput } from "./helpers/sandbox-spec.js";
 import { snapshotFixture } from "./helpers/snapshot.js";
 import { deferred, fakeTimer } from "./helpers/timer.js";
@@ -17,12 +18,12 @@ beforeAll(() => {
 });
 afterAll(() => fixture?.cleanup());
 
-function setup(backend: { allowDockerDesktop?: boolean } = { allowDockerDesktop: true }) {
+function setup(backend = desktopBackend) {
   const fake = fakeRuntime();
   const clock = fakeTimer();
   let next = 0;
   const manager = createSandboxManager({
-    runtime: fake.runtime, instanceId, image: PROBE_IMAGE, timer: clock.timer, ...backend,
+    runtime: fake.runtime, instanceId, image: PROBE_IMAGE, timer: clock.timer, backend,
     limits: { ...DEFAULT_SANDBOX_LIMITS, taskTimeoutMs: 100 },
     newSandboxId: () => (++next).toString(16).padStart(32, "0"),
     workloads: {
@@ -46,11 +47,34 @@ it("reconciles first and verifies inspect before starting, then kills and verifi
   expect(manager.activeCount()).toBe(0);
 });
 
-it.each([{}, { allowDockerDesktop: false }])("requires explicit Docker Desktop opt-in with %j", async (backend) => {
-  const { manager, calls } = setup(backend);
+it("rejects a forged backend profile at construction", () => {
+  expect(() => setup({ ...desktopBackend, profile: { ...desktopBackend.profile } }))
+    .toThrow(expect.objectContaining({ code: "runtime_error" }));
+});
+
+it.each([
+  ["missing backend", {}],
+  ["negative hostUid", { backend: { ...desktopBackend, hostUid: -1 } }],
+  ["NaN hostUid", { backend: { ...desktopBackend, hostUid: NaN } }],
+  ["fractional hostUid", { backend: { ...desktopBackend, hostUid: 1.5 } }],
+  ["undefined hostUid", { backend: { ...desktopBackend, hostUid: undefined } }],
+  ["negative hostGid", { backend: { ...desktopBackend, hostGid: -1 } }],
+  ["NaN hostGid", { backend: { ...desktopBackend, hostGid: NaN } }],
+  ["fractional hostGid", { backend: { ...desktopBackend, hostGid: 1.5 } }],
+  ["undefined hostGid", { backend: { ...desktopBackend, hostGid: undefined } }],
+  ["unknown profile name", { backend: { ...desktopBackend, profile: { ...desktopBackend.profile, name: "unknown" } } }],
+] as const)("rejects manager construction with %s", (_label, options) => {
+  expect(() => createSandboxManager({
+    runtime: fakeRuntime().runtime, instanceId, image: PROBE_IMAGE, timer: fakeTimer().timer,
+    newSandboxId: () => "1".repeat(32), ...options,
+  } as SandboxManagerOptions)).toThrow(expect.objectContaining({ code: "runtime_error" }));
+});
+
+it("rejects a Desktop daemon under the rootless profile before creating a container", async () => {
+  const { manager, calls } = setup(rootlessBackend);
   await manager.reconcile();
   expect(await manager.preflight(binding)).toMatchObject({
-    isolation: "unavailable", backend: "docker_desktop", checks: { daemon_backend: false },
+    isolation: "unavailable", backend: "rootless-linux", checks: { daemon_backend: false },
   });
   expect(calls).not.toContain("create");
 });

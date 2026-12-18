@@ -34,7 +34,7 @@ async function setup() {
   const fake = fakeRuntime();
   let next = 0;
   const manager = createSandboxManager({
-    runtime: fake.runtime, instanceId, image: PROBE_IMAGE, timer: idleDeadline.timer, allowDockerDesktop: true,
+    runtime: fake.runtime, instanceId, image: PROBE_IMAGE, timer: idleDeadline.timer, backend: fake.backend,
     limits, newSandboxId: () => (++next).toString(16).padStart(32, "0"),
     workloads: { demo: { entrypoint: "/bin/echo", argv: ["synthetic"] } },
   });

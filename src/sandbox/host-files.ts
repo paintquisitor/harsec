@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { sessionIdSchema } from "../core/run-state.js";
 import { checkSourcePath, type RunScope } from "../core/scope.js";
+import { BACKEND_PROFILES, type BackendExpectation, type BackendProfileName } from "./backend-profile.js";
 import { SandboxError, type SandboxErrorCode } from "./errors.js";
 import { manifestHash, sha256, snapshotIdFor, type ManifestEntry, type StagedSnapshot } from "./snapshot.js";
 import { absoluteMountPathSchema } from "./spec.js";
@@ -33,7 +34,32 @@ function ensurePrivateDirectory(path: string, code: SandboxErrorCode): void {
       (stat.mode & 0o7777) !== 0o700 || realpathSync(path) !== path) throw new SandboxError(code);
 }
 
-export function resolveDockerBinary(path = "/usr/local/bin/docker"): string {
+export function defaultDockerBinary(): string {
+  if (process.platform === "linux") return "/usr/bin/docker";
+  if (process.platform === "darwin") return "/usr/local/bin/docker";
+  throw new SandboxError("runtime_unavailable");
+}
+
+export function defaultDockerSocket(): string {
+  if (process.platform === "linux") {
+    const uid = process.getuid?.();
+    if (uid === undefined || uid === 0) throw new SandboxError("runtime_unavailable");
+    return `/run/user/${uid}/docker.sock`;
+  }
+  if (process.platform === "darwin") return join(homedir(), ".docker/run/docker.sock");
+  throw new SandboxError("runtime_unavailable");
+}
+
+export function backendExpectation(name: BackendProfileName): BackendExpectation {
+  const hostUid = process.getuid?.();
+  const hostGid = process.getgid?.();
+  if (hostUid === undefined || hostUid === 0 || hostGid === undefined || !Object.hasOwn(BACKEND_PROFILES, name)) {
+    throw new SandboxError("runtime_unavailable");
+  }
+  return { profile: BACKEND_PROFILES[name], hostUid, hostGid };
+}
+
+export function resolveDockerBinary(path = defaultDockerBinary()): string {
   return filesystem("runtime_unavailable", () => {
     if (!isAbsolute(path)) throw new SandboxError("runtime_unavailable");
     const real = realpathSync(path);
@@ -44,13 +70,19 @@ export function resolveDockerBinary(path = "/usr/local/bin/docker"): string {
   });
 }
 
-export function resolveDockerSocket(path = join(homedir(), ".docker/run/docker.sock")): string {
+export function resolveDockerSocket(path = defaultDockerSocket()): string {
   return filesystem("runtime_unavailable", () => {
     if (!isAbsolute(path)) throw new SandboxError("runtime_unavailable");
     const real = realpathSync(path);
     const stat = lstatSync(real);
     if (!absoluteMountPathSchema.safeParse(real).success || !stat.isSocket() ||
         stat.uid !== process.getuid?.()) throw new SandboxError("runtime_unavailable");
+    if (process.platform === "linux") {
+      const parent = lstatSync(dirname(real));
+      if (!parent.isDirectory() || parent.uid !== process.getuid?.() || (parent.mode & 0o7777) !== 0o700) {
+        throw new SandboxError("runtime_unavailable");
+      }
+    }
     return real;
   });
 }

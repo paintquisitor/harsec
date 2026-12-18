@@ -1,11 +1,12 @@
+import type { BackendExpectation } from "../../src/sandbox/backend-profile.js";
 import { SandboxError } from "../../src/sandbox/errors.js";
 import { containerIdSchema, type ContainerId, type ContainerInspect, type ContainerRuntime, type StartResult } from "../../src/sandbox/runtime.js";
 import { LABEL, type ContainerSpec } from "../../src/sandbox/spec.js";
-import { compliantInspect, compliantProbeOutput, desktopInfo } from "./probe-output.js";
+import { compliantInspect, compliantProbeOutput, desktopBackend, desktopInfo, rootlessInfo } from "./probe-output.js";
 
-export function fakeRuntime() {
+export function fakeRuntime(backend: BackendExpectation = desktopBackend) {
   let next = 0;
-  let info = desktopInfo;
+  let info = backend.profile.name === "rootless-linux" ? rootlessInfo : desktopInfo;
   const calls: string[] = [];
   const containers = new Map<ContainerId, ContainerInspect>();
   const specs = new Map<ContainerId, ContainerSpec>();
@@ -13,7 +14,7 @@ export function fakeRuntime() {
   const changes = {
     inspect: (_result: ContainerInspect) => {},
     start: async (id: ContainerId, _signal?: AbortSignal): Promise<StartResult> =>
-      ({ kind: "exited", stdout: compliantProbeOutput(specs.get(id)!) }),
+      ({ kind: "exited", stdout: compliantProbeOutput(specs.get(id)!, {}, backend.profile) }),
     exit: { ExitCode: 0, OOMKilled: false, Status: "exited" },
     missingImage: false,
   };
@@ -63,7 +64,7 @@ export function fakeRuntime() {
     },
   };
   return {
-    runtime, calls, containers, faults, changes,
+    runtime, calls, containers, faults, changes, backend,
     setInfo(value: typeof info) { info = value; },
     instances: () => [...containers.values()].map(({ Config }) => Config.Labels[LABEL.instance]),
   };

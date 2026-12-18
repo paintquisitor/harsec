@@ -18,7 +18,7 @@ async function setup(timer = idleDeadline.timer) {
   const fake = fakeRuntime();
   let next = 0;
   const manager = createSandboxManager({
-    runtime: fake.runtime, instanceId, image: PROBE_IMAGE, timer, allowDockerDesktop: true,
+    runtime: fake.runtime, instanceId, image: PROBE_IMAGE, timer, backend: fake.backend,
     newSandboxId: () => (++next).toString(16).padStart(32, "0"),
   });
   await manager.reconcile();

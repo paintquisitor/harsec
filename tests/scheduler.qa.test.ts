@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { copyFileSync, readFileSync } from "node:fs";
+import { chmodSync, copyFileSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it, vi } from "vitest";
@@ -16,6 +16,7 @@ import { DEFAULT_SANDBOX_LIMITS, LABEL, PROBE_IMAGE } from "../src/sandbox/spec.
 import { createSandboxTaskExecutor } from "../src/sandbox/task-executor.js";
 import { createSessionManager, type DurableRun } from "../src/sessions/session-manager.js";
 import { systemTimer } from "../src/sessions/system-timer.js";
+import { itBackend } from "./helpers/docker-backend.js";
 import { testGrant } from "./helpers/grant.js";
 import { done, readyRun, spec, taskSchedule, taskSession } from "./helpers/plan.js";
 import { snapshotFixture, syntheticSource } from "./helpers/snapshot.js";
@@ -417,6 +418,8 @@ it("Q9 persists cancellation before both active executors receive abort", async 
 it("Q10 upgrades a copied v3 DB, preserving every legacy row", async () => {
   const { path } = fileFixture();
   copyFileSync(new URL("./fixtures/state-v3.db", import.meta.url), path);
+  // A git checkout leaves the fixture group-readable; the store only opens owner-only files.
+  chmodSync(path, 0o600);
   const tables = ["runs", "run_events", "run_checkpoints", "run_evidence", "run_grants", "run_usage"];
   const before = tables.map((table) => readSql(path, `SELECT * FROM ${table} ORDER BY run_id`));
   expect(readSql(path, "PRAGMA user_version")).toEqual([{ user_version: 3 }]);
@@ -435,6 +438,7 @@ it("Q10 upgrades a copied v3 DB, preserving every legacy row", async () => {
 });
 
 it.skipIf(process.env.SH_SANDBOX_IT !== "1")("Docker Q3/Q4 persists an output limit and still executes the following workload", async () => {
+  const backend = itBackend();
   const temp = snapshotFixture();
   cleanup.push(temp.cleanup);
   syntheticSource(temp.source);
@@ -450,7 +454,7 @@ it.skipIf(process.env.SH_SANDBOX_IT !== "1")("Docker Q3/Q4 persists an output li
   });
   const makeManager = () => createSandboxManager({
     runtime, instanceId, image: PROBE_IMAGE, timer: systemTimer, limits,
-    newSandboxId: () => randomBytes(16).toString("hex"), allowDockerDesktop: true,
+    newSandboxId: () => randomBytes(16).toString("hex"), backend,
     workloads: {
       bounded: { entrypoint: "/bin/sh", argv: ["-c", "head -c 131072 /dev/zero"] },
       marker: { entrypoint: "/bin/echo", argv: ["synthetic scheduler marker"] },

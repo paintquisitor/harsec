@@ -51,6 +51,7 @@ function script(seed: number) {
   return { plan, state, checkpoints };
 }
 
+// A correctness sweep, not a timing bound: it needs ~2 s alone and more under a loaded full run.
 it("replays 500 deterministic scripts and rejects single mutations that break history invariants", () => {
   for (let seed = 0; seed < 500; seed++) {
     const { plan, state, checkpoints } = script(seed);
@@ -85,7 +86,7 @@ it("replays 500 deterministic scripts and rejects single mutations that break hi
       }
     }
   }
-});
+}, 30_000);
 
 const binding = { runAttempt: 1, runSeq: 3 };
 const singleTask = { schedule: taskSchedule, tasks: canonicalPlan(run, grant, [spec("a")]) };
