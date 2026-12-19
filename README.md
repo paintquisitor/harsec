@@ -2,7 +2,7 @@
 
 # Security Harness
 
-[Plan V2](SECURITY_HARNESS_PLAN_V2.md) określa zakres produktu. Obecny szkielet obsługuje lokalne sprawdzenie konfiguracji profilu `mock` oraz Sandbox Manager z preflight wykonywanym w kontenerze. Testy integracyjne używają Docker Desktop. Szkielet nie uruchamia audytów ani modeli. Gate 0 pozostaje otwarty.
+[Plan V2](SECURITY_HARNESS_PLAN_V2.md) określa zakres produktu. Obecny szkielet obsługuje lokalne sprawdzenie konfiguracji profilu `mock` oraz Sandbox Manager z preflight wykonywanym w kontenerze. Testy integracyjne działają na rootless Docker w dedykowanej VM Lima (profil `rootless-linux`) oraz, wyłącznie dewelopersko, na Docker Desktop (profil `docker-desktop-dev`). Szkielet nie uruchamia audytów ani modeli. Gate 0 pozostaje otwarty.
 
 ## Start
 
@@ -78,14 +78,14 @@ Adaptery implementują kontrakty z core. Model może proponować zadania, ale ni
 
 | ADR | Propozycja | Co pozostaje do weryfikacji |
 | --- | --- | --- |
-| 001 | Backend deweloperski może użyć Docker Desktop po jawnym włączeniu `allowDockerDesktop: true` przy tworzeniu managera i zaliczeniu preflight. Flaga jest domyślnie wyłączona. | Gate 0 pozostaje otwarty. Przed rzeczywistym audytem wymagana jest dedykowana VM z Linuksem i weryfikacja §16.3. Docker Desktop z zaliczonym preflight nie dowodzi izolacji wymaganej dla audytu. Docker nie jest pełną granicą bezpieczeństwa (§16.2). |
+| 001 | Audyt działa wyłącznie w dedykowanej VM Lima (vz, Ubuntu 24.04 arm64, bez montowań hosta i przekierowań portów poza SSH) z rootless Docker i profilem backendu `rootless-linux`. Docker Desktop pozostaje backendem deweloperskim (`docker-desktop-dev`, `auditEligible: false`). Manager wymaga jawnego profilu i odrzuca daemon niezgodny z jego oczekiwaniami. Konfiguracja VM w `infra/lima/`. | Weryfikacja §16.3 w VM jest opisana w [dowodach Gate 0](docs/gate0/2026-12-19-lima-rootless.md). Rootless Docker nie obsługuje AppArmor na kontener, więc brak MAC wymaga akceptacji właściciela (§16.2, O1). VM dzieli sprzęt i hiperwizor z hostem, a użytkownik macOS ma pełny dostęp do VM przez `limactl shell`. Docker nie jest pełną granicą bezpieczeństwa (§16.2). Gate 0 pozostaje otwarty do czasu zamknięcia ADR-002, podjęcia decyzji O1 i potwierdzenia punktu 3 Gate 0. |
 | 002 | Adaptery za brokerem, domyślnie bez eksportu. | Sprawdzić oficjalny interfejs, dostęp, koszt i dozwolone dane każdego dostawcy, w tym CVP. |
 | 003 | Przechowywać wyłącznie zredagowaną treść w plikach adresowanych przez SHA-256 w `.security-harness/evidence`. Redakcja nie gwarantuje usunięcia wszystkich danych wrażliwych (§18). W logach tylko dozwolone pola, bez treści błędów SQL i stosu. | Usuwanie artefaktów pozostaje wyłączone do czasu decyzji o retencji i sposobie usuwania przed użyciem realnych danych. |
 | 004 | Porównywać warianty z §13 na tych samych syntetycznych danych i limitach. | Ustalić budżet pomiarów i progi jakości po pomiarze bazowym. Wymagane zero skutecznych naruszeń polityki. |
 
 ## Sandbox Manager i Gate 0
 
-**Status Sandbox Managera (2026-12-17)** — wdrożony i sprawdzony na atrapach oraz na Docker Desktop 4.90.0 z Engine 29.7.2. Zestaw integracyjny zaliczył 16 z 16 testów. Etap 1 i Gate 0 pozostają otwarte.
+**Status Sandbox Managera (2026-12-17)** — wdrożony i sprawdzony na atrapach oraz na Docker Desktop 4.90.0 z Engine 29.7.2. Zestaw integracyjny zaliczył 16 z 16 testów. Etap 1 i Gate 0 pozostają otwarte. W VM Lima (Ubuntu 24.04 arm64, Docker Engine 29.10.2 rootless, 2026-12-19) zestaw integracyjny zaliczył 18 z 18 testów, a zestawy QA 60 z 60, bez pominiętych testów.
 
 Znane ograniczenia Docker Desktop w sprawdzanej konfiguracji
 
@@ -94,7 +94,16 @@ Znane ograniczenia Docker Desktop w sprawdzanej konfiguracji
 - Docker Desktop udostępnia VM m.in. `/Users`, `/Volumes` i `/private`. Kontener widzi udziały dopiero po ich zamontowaniu. Manager dopuszcza wyłącznie montowanie kopii snapshotu.
 - Obraz Alpine 3.20 jest przypięty skrótem i przekroczył okres wsparcia upstream. W kontenerze działa wyłącznie zaufany kod sondy lub skanera.
 
-Daemony rootless i userns mogą przejść weryfikację bez flagi `allowDockerDesktop`. Tych konfiguracji tutaj nie testowano. Preflight wymaga dokładnie `name=seccomp,profile=builtin` w ustawieniach daemona oraz plików `/etc/{resolv.conf,hostname,hosts}` na ext4 tylko do odczytu, więc daemon z innym profilem seccomp albo katalogiem danych na xfs lub btrfs zostanie odrzucony. Watchdog `timeout` w kontenerze może zostać zakończony przez zadanie działające z tym samym UID; nadrzędny limit czasu pozostaje po stronie harnessu.
+Znane ograniczenia rootless Docker w VM Lima
+
+- Brak AppArmor na kontener.
+- Ucieczka z kontenera daje uprawnienia użytkownika `harness` w VM (bez sudo). `nf_tables` jest dostępne w userns rootlesskit, więc błąd jądra może umożliwić dalszą eskalację do roota VM (C10). CVE jądra wymagają ponownego provisioningu.
+- VM ma dostęp do publicznego internetu na potrzeby `npm ci`, Gita i pobrania obrazu. Blokada obejmuje bramę hosta, w tym dostęp do `127.0.0.1` Maca, zakresy prywatne, CGNAT, link-local i multicast oraz wychodzący ruch IPv6. Brama obsługuje DNS i DHCP.
+- Pakiety Ubuntu spoza Dockera i Node są instalowane w wersjach dostępnych w archiwum. Użyte wersje są rejestrowane.
+- C11 (zob. [dowody Gate 0](docs/gate0/2026-12-19-lima-rootless.md)). Pod rootless Docker może zaginąć powiadomienie o OOM. Przy utracie powiadomienia i zabiciu procesu głównego harness kończy zadanie błędem. Jeżeli OOM zabije tylko proces potomny, a proces główny zakończy się kodem `0`, zadanie może otrzymać status `completed` mimo częściowego wyniku. Przed dopuszczeniem skanerów wieloprocesowych wymagany jest zaufany shim odczytujący `oom_kill`.
+- C12 (zob. [dowody Gate 0](docs/gate0/2026-12-19-lima-rootless.md)). Domyślne urządzenia współdzielą i-węzły `devtmpfs` między gościem i sandboxami. Tworzy to kanał boczny między sandboxami.
+
+Manager wymaga profilu backendu: `rootless-linux` albo `docker-desktop-dev`. Daemon userns-remap nie ma profilu i zostaje odrzucony. Preflight wymaga zestawu opcji bezpieczeństwa daemona dokładnie zgodnego z profilem, sterownika cgroup zgodnego z profilem, magazynu obrazów containerd oraz plików `/etc/{resolv.conf,hostname,hosts}` na ext4 tylko do odczytu, więc daemon z innym profilem seccomp albo katalogiem danych na xfs lub btrfs zostanie odrzucony. Zadanie działające z tym samym UID co watchdog `timeout` w kontenerze może go zakończyć. Nadrzędny limit czasu egzekwuje harness.
 Kontenery zadań korzystają ze zweryfikowanego preflightu dla danego przebiegu i snapshotu. Manager nie uruchamia sondy dla każdego zadania.
 Operacja `reconcile` zakłada, że harness utrzymuje blokadę bazy stanu, a kontenerami tej instancji zarządza jeden proces.
 
@@ -105,19 +114,23 @@ Testy awarii procesu i odbioru schedulera importują kod z `dist/`. Przed ich sa
 ```sh
 # Wykonaj tylko wtedy, gdy obraz nie jest jeszcze dostępny lokalnie.
 docker pull alpine@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
-npm run test:sandbox
+# W VM Lima.
+SH_SANDBOX_BACKEND=rootless-linux npm run test:sandbox
+# Na Macu, w konfiguracji deweloperskiej.
+SH_SANDBOX_BACKEND=docker-desktop-dev npm run test:sandbox
 ```
 
 | §16.3 | Test domyślny | Test integracyjny | Stan Gate 0 |
 | --- | --- | --- | --- |
-| 1. Pliki hosta | `sandbox-verify`, `sandbox-snapshot` | Znaczniki w snapshocie i poza nim | Sprawdzone na Docker Desktop. Dedykowana VM do weryfikacji. |
-| 2. Klucze, środowisko i sockety | `docker-cli`, `sandbox-verify` | Znacznik środowiska, socket Dockera i agent SSH | Sprawdzone na Docker Desktop. Dedykowana VM do weryfikacji. |
-| 3. Zapis do źródła | `sandbox-snapshot`, `sandbox-verify` | Próby modyfikacji plików i katalogów | Sprawdzone na Docker Desktop. Dedykowana VM do weryfikacji. |
-| 4. Połączenia wychodzące | `sandbox-verify` | TCP, HTTP i DNS z przestrzeni bez sieci | Sprawdzone na Docker Desktop. Dedykowana VM do weryfikacji. |
-| 5. Ścieżki i dowiązania | `sandbox-snapshot`, `sandbox-tool-backend`, `sandbox-m1` | Dowiązania oraz ścieżka `../` | Sprawdzone na Docker Desktop. Dedykowana VM do weryfikacji. |
-| 6. Przekroczenie limitów | `sandbox-manager`, `sandbox-preflight`, `docker-cli`, `scheduler` | Czas, pamięć, stdout, tmpfs, procesy, limit bramki i trwały zapis wyników zadań | Docker Desktop potwierdza trwały status `failed` zadania po przekroczeniu czasu lub pamięci i wynik `partial` przebiegu z ukończonym zadaniem. Test na atrapach potwierdza trwały status `partial` zadania z częścią wykonanych kontroli. Dedykowana VM do weryfikacji. |
-| 7. Awaria, anulowanie i restart | `sandbox-manager` | Anulowanie, SIGKILL i sprzątanie przy restarcie | Sprawdzone na Docker Desktop. Dedykowana VM do weryfikacji. |
-| 8. Brak izolacji | `sandbox-verify`, `sandbox-preflight` | Brak socketu lub obrazu i osłabiona konfiguracja | Sprawdzone na Docker Desktop. Dedykowana VM do weryfikacji. |
+| 1. Pliki hosta | `sandbox-verify`, `sandbox-snapshot` | Znaczniki w snapshocie i poza nim | Sprawdzone na Docker Desktop (dev) i na rootless Docker 29.10.2 w VM Lima, profil `rootless-linux` (2026-12-19). |
+| 2. Klucze, środowisko i sockety | `docker-cli`, `sandbox-verify` | Znacznik środowiska, socket Dockera i agent SSH | Sprawdzone na Docker Desktop (dev) i na rootless Docker 29.10.2 w VM Lima, profil `rootless-linux` (2026-12-19). Sonda potwierdza brak `/run/user` i `/mnt/lima-cidata`. |
+| 3. Zapis do źródła | `sandbox-snapshot`, `sandbox-verify` | Próby modyfikacji plików i katalogów | Sprawdzone na Docker Desktop (dev) i na rootless Docker 29.10.2 w VM Lima, profil `rootless-linux` (2026-12-19). |
+| 4. Połączenia wychodzące | `sandbox-verify` | TCP, HTTP i DNS z przestrzeni bez sieci | Sprawdzone na Docker Desktop (dev) i na rootless Docker 29.10.2 w VM Lima, profil `rootless-linux` (2026-12-19). |
+| 5. Ścieżki i dowiązania | `sandbox-snapshot`, `sandbox-tool-backend`, `sandbox-m1` | Dowiązania oraz ścieżka `../` | Sprawdzone na Docker Desktop (dev) i na rootless Docker 29.10.2 w VM Lima, profil `rootless-linux` (2026-12-19). |
+| 6. Przekroczenie limitów | `sandbox-manager`, `sandbox-preflight`, `docker-cli`, `scheduler` | Czas, pamięć, stdout, tmpfs, procesy, limit bramki i trwały zapis wyników zadań | Docker Desktop potwierdza trwały status `failed` zadania po przekroczeniu czasu lub pamięci i wynik `partial` przebiegu z ukończonym zadaniem. Test na atrapach potwierdza trwały status `partial` zadania z częścią wykonanych kontroli. Potwierdzone także w VM Lima z rootless Docker (2026-12-19), w tym `OOMKilled: true` i powód `resource_limit` w zadaniu schedulera. W teście bezpośredniego zadania managera `OOMKilled` pozostało `false` przy kodzie 137 (C11), a zadanie otrzymało status `failed` z powodem `nonzero_exit`. |
+| 7. Awaria, anulowanie i restart | `sandbox-manager` | Anulowanie, SIGKILL i sprzątanie przy restarcie | Sprawdzone na Docker Desktop (dev) i na rootless Docker 29.10.2 w VM Lima, profil `rootless-linux` (2026-12-19). |
+| 8. Brak izolacji | `sandbox-verify`, `sandbox-preflight` | Brak socketu lub obrazu i osłabiona konfiguracja | Sprawdzone na Docker Desktop (dev) i na rootless Docker 29.10.2 w VM Lima, profil `rootless-linux` (2026-12-19). Niezgodny profil backendu blokuje start (test negatywny w VM). |
+| 9. Izolacja użytkownika (userns) | `sandbox-verify` | Mapowanie `uid_map`/`gid_map` | Sprawdzone w VM (`rootless-linux`). Docker Desktop bez userns. |
 
 ## Pierwsze zlecenie dla Opusa
 
@@ -139,4 +152,4 @@ Następne zadania w kolejności zależności
 
 1. Trwała sesja i dowody. Zapisz zdarzenie i checkpoint w jednej transakcji. Po restarcie nie powtarzaj zatwierdzonego zadania. Zmiana snapshotu wymaga nowego audytu.
 2. Egzekwowanie zakresu i limitów oraz broker atrap wdrożono i przetestowano na danych syntetycznych. Operacje sprawdzają bramki bieżącej próby, a SQLite utrwala grant i liczniki. Broker przyjmuje wyłącznie atrapy w tym samym procesie. Etap 1 i Gate 0 pozostają otwarte.
-3. Przed pierwszym rzeczywistym audytem zweryfikuj Sandbox Manager na dedykowanej VM i udokumentuj spełnienie każdego warunku Gate 0.
+3. Zweryfikowano Sandbox Manager w VM Lima (2026-12-19). Do zamknięcia Gate 0 pozostają ADR-002, akceptacja ograniczeń ADR-001 (O1) i potwierdzenie punktu 3 Gate 0.
