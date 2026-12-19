@@ -29,6 +29,14 @@ parametry instancji to `vz`, `aarch64`, 4 CPU, 4 GiB RAM, 15 GiB dysku,
 `plain: true` i pusta lista montowań. Po utworzeniu VM na hoście muszą
 pozostać co najmniej 3 GB wolnego miejsca.
 
+Każda zmiana szablonu wymaga odtworzenia VM. Zatrzymaj instancję, usuń ją
+poleceniem `limactl delete security-harness`, a następnie wykonaj powyższe
+polecenia `limactl create` i `limactl start`. Jeśli skrypt startowy wykona
+się w instancji aprowizowanej przed zmianą montowań, ponownie zastosuje
+reguły zapory ruchu wychodzącego. Brak wymaganych montowań zatrzyma
+utwardzanie bez zapisania `boot-hardening.ok`, więc test gotowości zakończy
+się niepowodzeniem.
+
 ## Weryfikacja konfiguracji
 
 Jako administrator VM sprawdź znacznik
@@ -40,6 +48,11 @@ a `/var/run/docker.sock` ma być nieobecny. Ograniczenie AppArmor
 montowań virtiofs, 9p i sshfs. Użytkownik `harness` ma jedną grupę o tej samej
 nazwie, brak uprawnień sudo, katalog domowy o trybie 0750 oraz rozłączne
 zakresy `655360:65536` w `/etc/subuid` i `/etc/subgid`.
+
+Przy każdym starcie VM opcje montowania `/home` i `/tmp` muszą zawierać
+`nosuid` i `nodev`. Wpisy w `/etc/fstab` montują oba katalogi na nich samych,
+dzięki czemu migawki udostępniane kontenerom jako `/snapshot` dziedziczą oba
+ograniczenia, także po przełączeniu montowania na tryb tylko do odczytu.
 
 Połączenia z gościa do `192.168.5.2:22` oraz `192.168.5.2:18080` mają się
 nie udać. Na czas drugiej próby uruchom na Macu
@@ -108,6 +121,28 @@ Profil `docker-desktop-dev` służy wyłącznie do testów deweloperskich
 Nigdy nie dopuszcza audytu.
 
 ## Ograniczenia
+
+**C11. Utrata powiadomienia o OOM.** Jądro zawsze egzekwuje limit pamięci.
+Jeśli zabije proces główny, obowiązuje zasada fail-closed. Gdy Docker
+w trybie rootless nie odnotuje `OOMKilled`, Harness zgłosi błąd trwały
+(`nonzero_exit` → `invalid_result`). Testy akceptują oba rodzaje błędu
+wyłącznie dla profilu `rootless-linux`. Jeśli jądro zabije tylko proces
+potomny, a proces główny zakończy się kodem 0, utrata powiadomienia może
+pozostawić zadanie w stanie `completed` z niepełnym wynikiem skanowania.
+Otwarte wymaganie przed rejestracją dowolnego skanera wieloprocesowego to
+zaufany skrypt startowy z przypiętego obrazu. Po zakończeniu działania
+skanera skrypt musi odczytać licznik `oom_kill` z
+`/sys/fs/cgroup/memory.events` i wymusić niezerowy kod wyjścia, jeśli
+licznik jest większy od zera.
+
+**C12. Współdzielone urządzenia w trybie rootless.** Sześć montowań
+urządzeń współdzieli i-węzły `devtmpfs` gościa między wszystkimi
+sandboxami i gościem. Proces o UID 65534 może obserwować dostęp przez
+`inotify` lub zmieniać znaczniki czasu `/dev/null` i `/dev/urandom`.
+Umożliwia to kanał boczny lub ukryty między sandboxami, bez ucieczki
+z kontenera. Ryzyko rezydualne dla statycznych, zaufanych skanerów jest
+niskie. Oceń je ponownie przed wdrożeniem `dynamic-local` lub równoległym
+uruchamianiem skanerów dla wielu użytkowników.
 
 - Rootless Docker nie zapewnia polityki MAC dla poszczególnych kontenerów.
   Decyzja właściciela O1 pozostaje otwarta.

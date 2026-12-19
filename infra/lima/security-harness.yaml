@@ -101,6 +101,8 @@ provision:
         "docker-ce-rootless-extras=$DOCKER_VERSION" "containerd.io=$CONTAINERD_VERSION"
       rm -f /usr/sbin/policy-rc.d
       apt-mark hold docker-ce docker-ce-cli docker-ce-rootless-extras containerd.io
+      # Mask the rootful units at once, so a half-provisioned VM never starts them on reboot.
+      systemctl mask docker.service docker.socket containerd.service
 
       # 4. Node.js, pinned tarball + sha256.
       tmpdir=$(mktemp -d)
@@ -135,6 +137,29 @@ provision:
       printf 'nf_tables\n' >/etc/modules-load.d/security-harness.conf
       chmod 0644 /etc/modules-load.d/security-harness.conf
       modprobe nf_tables
+
+      # Bind mounts pass these flags to the snapshot mounts inside rootless containers.
+      missing_entries=()
+      for target in /home /tmp; do
+        entry="$target $target none bind,nosuid,nodev 0 0"
+        existing=$(awk -v target="$target" '!/^[[:space:]]*#/ && $2 == target' /etc/fstab)
+        if [ -z "$existing" ]; then
+          missing_entries+=("$entry")
+        elif [ "$existing" != "$entry" ]; then
+          printf 'Expected exactly one /etc/fstab entry for %s: %s\nFound:\n%s\n' "$target" "$entry" "$existing" >&2
+          exit 1
+        fi
+      done
+      if (( ${#missing_entries[@]} > 0 )); then
+        if [ -s /etc/fstab ] && [ -n "$(tail -c 1 /etc/fstab)" ]; then
+          printf '\n' >>/etc/fstab
+        fi
+        printf '%s\n' "${missing_entries[@]}" >>/etc/fstab
+      fi
+      systemctl daemon-reload
+      for target in /home /tmp; do
+        mountpoint -q "$target" || mount "$target"
+      done
 
       # 7. Rootless daemon config + install under a real systemd user session (not sudo -iu; D12).
       install -d -o "$H_USER" -g "$H_USER" -m 0700 "/home/$H_USER/.config" "/home/$H_USER/.config/docker"
@@ -174,6 +199,13 @@ provision:
     EOF
     systemctl enable nftables.service
     systemctl restart nftables.service
+    for target in /home /tmp; do
+      if ! options=$(findmnt -no VFS-OPTIONS --mountpoint "$target" | awk 'NR == 1 { print } END { if (NR != 1) exit 1 }') \
+        || [[ ",$options," != *,nosuid,* || ",$options," != *,nodev,* ]]; then
+        echo "$target must have exactly one mount with nosuid,nodev" >&2
+        exit 1
+      fi
+    done
     touch "$STATE/boot-hardening.ok"
 
 probes:
