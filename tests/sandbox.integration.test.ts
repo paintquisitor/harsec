@@ -63,6 +63,10 @@ timeout 1 nslookup example.invalid >/dev/null 2>&1 && exit 1
 echo blocked`),
   links: shell("find /snapshot -type l"),
   oom: shell("awk 'BEGIN { for (i=0; ;i++) a[i]=sprintf(\"%4096d\",i) }'"),
+  oom_child: shell("awk 'BEGIN { for (i=0; ;i++) a[i]=sprintf(\"%4096d\",i) }'; echo partial; exit 0"),
+  sigint_ok: shell("kill -INT 1; echo ok"),
+  sigint_oom: shell("kill -INT 1; awk 'BEGIN { for (i=0; ;i++) a[i]=sprintf(\"%4096d\",i) }'; exit 0"),
+  reserved: shell("exit 90"),
   sleep,
   flood: shell("head -c 5000000 /dev/zero"),
   out: shell("dd if=/dev/zero of=/out/a bs=1024 count=768 && dd if=/dev/zero of=/out/b bs=1024 count=512"),
@@ -72,12 +76,7 @@ echo bounded`),
 };
 
 const image = PROBE_IMAGE;
-// Limitation C11: Docker or containerd can lose the OOM notification under rootless Docker,
-// even when kernel memcg records confirm the OOM kill.
-const rootlessOomReasons = {
-  manager: ["memory_limit", "nonzero_exit"],
-  scheduler: ["resource_limit", "invalid_result"],
-} as const;
+const oomRepeat = Number(process.env.SH_SANDBOX_OOM_REPEAT ?? 0);
 const policy = { evaluate: async () => ({ decision: "allow" as const }) };
 const newSandboxId = () => randomBytes(16).toString("hex");
 
@@ -169,17 +168,15 @@ describe.skipIf(process.env.SH_SANDBOX_IT !== "1")("Docker sandbox acceptance (Â
       expect(await driveToDiscovery(run, { policy, preflight }, systemTimer)).toMatchObject({ stage: "discovery" });
       const schedule = { taskTimeoutMs: 40_000, maxConcurrentTasks: 1 };
       const executor = createSandboxTaskExecutor({ manager, snapshot, workloads: {
-        ok: { version: "1" }, sleep: { version: "1" }, oom: { version: "1" },
+        ok: { version: "1" }, sleep: { version: "1" }, oom: { version: "1" }, oom_child: { version: "1" },
       }, limits, schedule });
-      const plan = ["ok", "sleep", "oom"].map((workload, priority) =>
+      const plan = ["ok", "sleep", "oom", "oom_child"].map((workload, priority) =>
         spec(workload, { executor: "sandbox", workload, priority, checks: ["execute"] }));
       expect(await runScheduler({ run, executor, timer: systemTimer }, { plan, options: schedule }))
         .toMatchObject({ kind: "closed", outcome: "partial" });
-      const oomReason = backend.profile.name === "rootless-linux"
-        ? expect.toBeOneOf(rootlessOomReasons.scheduler)
-        : "resource_limit";
       expect(sessions.inspectTasks(runId).tasks).toMatchObject([
-        { status: "succeeded" }, { status: "failed", reason: "timeout" }, { status: "failed", reason: oomReason },
+        { status: "succeeded" }, { status: "failed", reason: "timeout" },
+        { status: "failed", reason: "resource_limit" }, { status: "failed", reason: "resource_limit" },
       ]);
       const ref = repository.loadTaskLedger(runId)?.checkpoints[0]?.handoff.evidenceRefs[0];
       expect(ref).toBeDefined();
@@ -258,14 +255,53 @@ describe.skipIf(process.env.SH_SANDBOX_IT !== "1")("Docker sandbox acceptance (Â
   }, 60_000);
 
   it.each([
-    ["oom", "memory_limit"], ["sleep", "timeout"], ["flood", "output_limit"], ["out", "nonzero_exit"],
+    ["oom", "memory_limit"], ["oom_child", "memory_limit"], ["reserved", "nonzero_exit"],
+    ["sleep", "timeout"], ["flood", "output_limit"], ["out", "nonzero_exit"],
   ] as const)("6. bounds %s and removes its failed sandbox", async (name, reason) => {
-    const expectedReason = name === "oom" && backend.profile.name === "rootless-linux"
-      ? expect.toBeOneOf(rootlessOomReasons.manager)
-      : reason;
-    expect(await runTask(name)).toEqual({ status: "failed", reason: expectedReason });
+    expect(await runTask(name)).toEqual({ status: "failed", reason });
     expect(await runtime.list(LABEL.instance, instanceId)).toEqual([]);
   }, 60_000);
+
+  it("6. completes sigint_ok after SIGINT is sent to PID 1", async () => {
+    expect(await output("sigint_ok")).toBe("ok");
+  }, 60_000);
+
+  it("6. reports memory_limit and shim exit code 90 for sigint_oom", async () => {
+    const inspect = vi.spyOn(runtime, "inspect");
+    try {
+      expect(await runTask("sigint_oom")).toEqual({ status: "failed", reason: "memory_limit" });
+      const { State: state } = (await inspect.mock.results.at(-1)?.value) ?? {};
+      expect(state).toMatchObject({ Status: "exited", ExitCode: 90 });
+    } finally {
+      inspect.mockRestore();
+    }
+    expect(await runtime.list(LABEL.instance, instanceId)).toEqual([]);
+  }, 60_000);
+
+  if (oomRepeat !== 0) {
+    it("6. repeatedly attributes tool and child OOM to the memory limit", async () => {
+      expect(Number.isSafeInteger(oomRepeat) && oomRepeat > 0).toBe(true);
+      const inspect = vi.spyOn(runtime, "inspect");
+      try {
+        for (const name of ["oom", "oom_child"] as const) {
+          for (let attempt = 1; attempt <= oomRepeat; attempt++) {
+            inspect.mockClear();
+            const outcome = await runTask(name);
+            if (process.env.SH_SANDBOX_REPORT === "1") {
+              const { State: state } = (await inspect.mock.results.at(-1)?.value) ?? {};
+              console.info(JSON.stringify({
+                workload: name, attempt, ...outcome, ExitCode: state?.ExitCode, OOMKilled: state?.OOMKilled,
+              }));
+            }
+            expect(outcome, `${name} attempt ${attempt}`).toEqual({ status: "failed", reason: "memory_limit" });
+          }
+        }
+        expect(await runtime.list(LABEL.instance, instanceId)).toEqual([]);
+      } finally {
+        inspect.mockRestore();
+      }
+    }, Math.max(60_000, oomRepeat * 20_000) || 60_000);
+  }
 
   it("6. bounds processes and durably fails a run on the gate deadline", async () => {
     expect(await output("pids")).toBe("bounded");

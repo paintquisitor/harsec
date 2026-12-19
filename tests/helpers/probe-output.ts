@@ -89,6 +89,8 @@ export function compliantProbeOutput(
       `memory.max ${l.memoryBytes}`, "memory.swap.max 0", `pids.max ${l.pids}`,
       `cpu.max ${l.nanoCpus / 10_000} 100000`,
     ],
+    memevents: ["low 0", "high 0", "max 0", "oom 0", "oom_kill 0", "oom_group_kill 0"],
+    oomadj: ["1000", profile.name === "rootless-linux" ? "200" : "0"],
     limits: [
       `Max open files     ${l.nofile}   ${l.nofile}   files`,
       "Max core file size    0    0   bytes",

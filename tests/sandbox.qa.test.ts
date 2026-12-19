@@ -109,6 +109,18 @@ describe("X1 missing isolation", () => {
   });
 });
 
+it.each([90, 91])("rejects reserved shim exit %i from a preflight container", async (exitCode) => {
+  const fake = setup();
+  fake.changes.exit.ExitCode = exitCode;
+  await fake.manager.reconcile();
+  expect(await fake.manager.preflight(binding)).toMatchObject({
+    isolation: "unavailable", checks: { probe_exit: false, removed: true },
+  });
+  expect(await fake.manager.runTask(binding, "scan"))
+    .toEqual({ status: "failed", reason: "isolation_unverified" });
+  expect(fake.containers.size).toBe(0);
+});
+
 it.each([
   { name: "Desktop with its matching profile", info: desktopInfo, backend: desktopBackend, expected: "verified" },
   { name: "rootless with its matching profile", info: rootlessInfo, backend: rootlessBackend, expected: "verified" },

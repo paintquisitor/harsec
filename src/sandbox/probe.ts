@@ -14,6 +14,8 @@ echo @@environ; tr '\\0' '\\n' < /proc/1/environ
 echo @@mountinfo; cat /proc/self/mountinfo
 echo @@cgroup; cat /proc/self/cgroup
 echo @@cgroupfs; for f in memory.max memory.swap.max pids.max cpu.max; do value=$(cat "/sys/fs/cgroup/$f"); printf '%s %s\\n' "$f" "$value"; done
+echo @@memevents; cat /sys/fs/cgroup/memory.events
+echo @@oomadj; (echo 1000 >/proc/self/oom_score_adj && cat /proc/self/oom_score_adj) || echo denied; cat /proc/self/oom_score_adj
 echo @@limits; cat /proc/self/limits
 echo @@net; for n in /sys/class/net/*; do
   if [ -d "$n" ]; then flags=$(cat "$n/flags"); printf '%s %s\\n' "\${n##*/}" "$flags"; fi
@@ -107,7 +109,7 @@ export function verifyInspect(inspect: ContainerInspect, spec: ContainerSpec, im
 }
 
 const SECTIONS = [
-  "id", "uidmap", "gidmap", "status", "environ", "mountinfo", "cgroup", "cgroupfs", "limits",
+  "id", "uidmap", "gidmap", "status", "environ", "mountinfo", "cgroup", "cgroupfs", "memevents", "oomadj", "limits",
   "net", "route", "route6", "paths", "writes", "pid", "lsm",
 ] as const;
 type Section = typeof SECTIONS[number];
@@ -230,6 +232,19 @@ export function verifyProbe(probe: ProbeOutput, spec: ContainerSpec, stageSuffix
   }
 
   const l = spec.limits;
+  const cgroup = sameArray(probe.cgroup, ["0::/"]) && probe.cgroupfs.length === 4 && contains(probe.cgroupfs, [
+    `memory.max ${l.memoryBytes}`, "memory.swap.max 0", `pids.max ${l.pids}`,
+    `cpu.max ${Math.floor(l.nanoCpus / 10_000)} 100000`,
+  ]);
+  const cgroupMount = mounts?.get("/sys/fs/cgroup");
+  const events = new Map<string, string>();
+  const validEvents = probe.memevents.every((line) => {
+    const match = /^([a-z_]+) ([0-9]+)$/.exec(line);
+    if (!match || events.has(match[1]!)) return false;
+    events.set(match[1]!, match[2]!);
+    return true;
+  });
+  const [childAdj, parentAdj = ""] = probe.oomadj;
   const interfaces = probe.net.map((line) => /^([\w.-]+) 0x([0-9a-f]+)$/.exec(line));
   // Mount sources may vary by backend; the bind root must still refer to the staged tree.
   return {
@@ -268,10 +283,11 @@ export function verifyProbe(probe: ProbeOutput, spec: ContainerSpec, stageSuffix
       && probe.route6.every((line) => line.trim().split(/\s+/).at(-1) === "lo")
       && interfaces.some((match) => match?.[1] === "lo")
       && interfaces.every((match) => !!match && (match[1] === "lo" || (BigInt("0x" + match[2]) & 1n) === 0n)),
-    cgroup: sameArray(probe.cgroup, ["0::/"]) && probe.cgroupfs.length === 4 && contains(probe.cgroupfs, [
-      `memory.max ${l.memoryBytes}`, "memory.swap.max 0", `pids.max ${l.pids}`,
-      `cpu.max ${Math.floor(l.nanoCpus / 10_000)} 100000`,
-    ]),
+    cgroup,
+    oom_events: cgroup && cgroupMount?.type === "cgroup2" && !cgroupMount.superOptions.includes("memory_localevents")
+      && validEvents && events.get("oom") === "0" && events.get("oom_kill") === "0",
+    oom_score_adj: probe.oomadj.length === 2 && childAdj === "1000" && /^-?[0-9]+$/.test(parentAdj)
+      && Number(parentAdj) >= -1000 && Number(parentAdj) <= 999,
     rlimits: rlimit("Max open files", l.nofile) && rlimit("Max core file size", 0) && rlimit("Max file size", l.outBytes),
   };
 }

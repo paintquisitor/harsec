@@ -22,7 +22,9 @@ it.each([
   expect(allPassed(report.checks)).toBe(true);
   expect(allPassed(verifyInspect(compliantInspect(spec), spec, digest, profile))).toBe(true);
   const parsed = parseProbeOutput(compliantProbeOutput(spec, {}, profile));
-  expect(allPassed(verifyProbe(parsed, spec, stageSuffix, backend))).toBe(true);
+  const checks = verifyProbe(parsed, spec, stageSuffix, backend);
+  expect(allPassed(checks)).toBe(true);
+  expect(checks).toMatchObject({ oom_events: true, oom_score_adj: true });
 });
 
 it("parses the daemon's lifecycle variants and still rejects weaker pre-start controls", () => {
@@ -183,12 +185,31 @@ it.each([
   ["probe_network", "80200001 lo", "80200001 eth0"],
   ["cgroup", "memory.max 268435456", "memory.max max"], ["cgroup", "pids.max 64", "pids.max max"],
   ["cgroup", "cpu.max 100000 100000", "cpu.max 50000 100000"],
+  ["oom_events", "oom_kill 0", "oom_kill 1"],
+  ["oom_events", "oom 0", "oom 1"],
+  ["oom_events", "oom_kill 0\n", ""],
+  ["oom_events", "low 0", "low 0\nlow 0"],
+  ["oom_events", "/sys/fs/cgroup ro - cgroup2 cgroup rw", "/sys/fs/cgroup ro - cgroup2 cgroup rw,memory_localevents"],
+  ["oom_events", "0::/", "0::/parent"],
+  ["oom_score_adj", "@@oomadj\n1000", "@@oomadj\ndenied"],
+  ["oom_score_adj", "@@oomadj\n1000", "@@oomadj\n999"],
+  ["oom_score_adj", "@@oomadj\n1000\n0", "@@oomadj\n1000\n1000"],
+  ["oom_score_adj", "@@oomadj\n1000\n0", "@@oomadj\n1000\n-1001"],
+  ["oom_score_adj", "@@oomadj\n1000\n0", "@@oomadj\n1000\nnope"],
+  ["oom_score_adj", "@@oomadj\n1000\n0", "@@oomadj\n1000"],
   ["probe_tmpfs", "/tmp rw,nosuid,nodev,noexec", "/tmp rw,nosuid,nodev"],
   ["probe_tmpfs", "size=16384k", "size=65536k"],
   ["shm", "size=1024k", "size=65536k"],
   ["rlimits", "Max open files     256   256", "Max open files     unlimited   unlimited"],
 ] as const)("rejects a weakened probe %s control", (check, from, to) => {
   expect(verifyProbe(parseProbeOutput(Buffer.from(output.replace(from, to))), spec, stageSuffix, desktopBackend)[check]).toBe(false);
+});
+
+it("rejects a non-numeric low counter independently of the cgroup check", () => {
+  const parsed = parseProbeOutput(Buffer.from(output.replace("low 0", "low nope")));
+  expect(verifyProbe(parsed, spec, stageSuffix, desktopBackend)).toMatchObject({
+    cgroup: true, oom_events: false,
+  });
 });
 
 it("rejects the probe when system path masks and read-only mounts are absent", () => {

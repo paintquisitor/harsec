@@ -13,6 +13,7 @@ import {
   sandboxLimitsSchema,
   type PinnedImage, type SandboxLimits,
 } from "./spec.js";
+import { SHIM_EXIT, taskCommand } from "./task-shim.js";
 
 export interface Workload { readonly entrypoint: string; readonly argv: readonly string[] }
 
@@ -193,10 +194,13 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
         if (started.kind !== "exited" || started.stdout.length > cap) return failed("output_limit");
         const { State: state } = await runtime.inspect(id, signal);
         if (signal.aborted) return failed("cancelled");
-        const exitedCleanly = state.Status === "exited" && !state.OOMKilled && state.ExitCode === 0;
-        if (report) report.checks.probe_exit = exitedCleanly;
-        if (state.OOMKilled) return failed("memory_limit");
-        if (state.Status !== "exited") return failed("runtime_error");
+        if (state.OOMKilled || state.Status !== "exited") {
+          if (report) report.checks.probe_exit = false;
+          return failed(state.OOMKilled ? "memory_limit" : "runtime_error");
+        }
+        if (mode === "task" && state.ExitCode === SHIM_EXIT.oom) return failed("memory_limit");
+        if (mode === "task" && state.ExitCode === SHIM_EXIT.unverified) return failed("runtime_error");
+        if (report) report.checks.probe_exit = state.ExitCode === 0;
         if (state.ExitCode !== 0) return failed("nonzero_exit");
 
         if (operation.mode === "preflight") {
@@ -279,13 +283,7 @@ export function createSandboxManager(options: SandboxManagerOptions): SandboxMan
       const workload = registry.get(name);
       if (!workload) throw new SandboxError("runtime_error");
       if (!absoluteMountPathSchema.safeParse(workload.entrypoint).success) return failed("runtime_error");
-      // Keep the shell as PID 1 so the BusyBox watchdog can kill its workload.
-      const seconds = Math.ceil(limits.taskTimeoutMs / 1000) + 2;
-      return withSandbox(binding, {
-        entrypoint: "/bin/sh",
-        argv: ["-c", '"$@"\nexit "$?"', "sandbox-task", "/bin/busybox", "timeout", "-s", "KILL", String(seconds),
-          workload.entrypoint, ...workload.argv],
-      }, { mode: "task" }, signal);
+      return withSandbox(binding, taskCommand(workload, limits), { mode: "task" }, signal);
     },
     activeCount: () => active.size,
     close() {

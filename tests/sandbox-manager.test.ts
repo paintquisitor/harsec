@@ -4,6 +4,7 @@ import { createSandboxManager, type SandboxManagerOptions } from "../src/sandbox
 import type { StartResult } from "../src/sandbox/runtime.js";
 import type { StagedSnapshot } from "../src/sandbox/snapshot.js";
 import { DEFAULT_SANDBOX_LIMITS, LABEL, PROBE_IMAGE, buildContainerSpec } from "../src/sandbox/spec.js";
+import { TASK_SHIM_SCRIPT } from "../src/sandbox/task-shim.js";
 import { fakeRuntime } from "./helpers/fake-runtime.js";
 import { desktopBackend, rootlessBackend } from "./helpers/probe-output.js";
 import { instanceId, runId, specInput } from "./helpers/sandbox-spec.js";
@@ -106,6 +107,11 @@ it("labels preflight and task containers and returns task stdout without parsing
   expect(await fake.manager.runTask(binding, "scanner")).toEqual({ status: "completed", stdout });
   expect(await fake.manager.runTask(binding, "relative")).toEqual({ status: "failed", reason: "runtime_error" });
   expect(create.mock.calls.map(([spec]) => spec.labels[LABEL.purpose])).toEqual(["preflight", "task"]);
+  expect(create.mock.calls[1]?.[0]).toMatchObject({
+    entrypoint: "/bin/sh",
+    argv: ["-c", TASK_SHIM_SCRIPT, "sandbox-task", "/bin/busybox", "timeout", "-s", "KILL", "3",
+      "/bin/sh", "-c", "true"],
+  });
 });
 
 it("rejects a fabricated snapshot before creating either a probe or a task", async () => {
@@ -120,9 +126,28 @@ it("rejects a fabricated snapshot before creating either a probe or a task", asy
 });
 
 it.each([
-  ["nonzero_exit", (fake: ReturnType<typeof setup>) => { fake.changes.exit.ExitCode = 7; }],
-  ["memory_limit", (fake: ReturnType<typeof setup>) => { fake.changes.exit.OOMKilled = true; }],
+  { Status: "exited", ExitCode: 0, OOMKilled: true, reason: "memory_limit" },
+  { Status: "exited", ExitCode: 90, OOMKilled: true, reason: "memory_limit" },
+  { Status: "running", ExitCode: 0, OOMKilled: true, reason: "memory_limit" },
+  { Status: "running", ExitCode: 90, OOMKilled: false, reason: "runtime_error" },
+  { Status: "exited", ExitCode: 90, OOMKilled: false, reason: "memory_limit" },
+  { Status: "exited", ExitCode: 91, OOMKilled: false, reason: "runtime_error" },
+  { Status: "exited", ExitCode: 1, OOMKilled: false, reason: "nonzero_exit" },
+  { Status: "exited", ExitCode: 137, OOMKilled: false, reason: "nonzero_exit" },
+])("maps $Status exit $ExitCode with OOMKilled=$OOMKilled to $reason and removes the container", async ({ reason, ...state }) => {
+  const fake = setup();
+  await fake.manager.reconcile();
+  expect(await fake.manager.preflight(binding)).toMatchObject({ isolation: "verified" });
+  Object.assign(fake.changes.exit, state);
+  expect(await fake.manager.runTask(binding, "scanner")).toEqual({ status: "failed", reason });
+  expect(fake.containers.size).toBe(0);
+  expect(fake.manager.activeCount()).toBe(0);
+});
+
+it.each([
   ["output_limit", (fake: ReturnType<typeof setup>) => { fake.changes.start = async () => ({ kind: "stdout_limit" }); }],
+  ["cancelled", (fake: ReturnType<typeof setup>) => { fake.changes.start = async () => ({ kind: "aborted" }); }],
+  ["timeout", (fake: ReturnType<typeof setup>) => { fake.changes.start = async () => ({ kind: "timeout" }); }],
   ["isolation_unverified", (fake: ReturnType<typeof setup>) => {
     fake.changes.inspect = (inspect) => { inspect.HostConfig.Privileged = true; };
   }],

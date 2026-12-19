@@ -48,6 +48,7 @@ it.each([
   ["completed", { outcome: "done", completedChecks: task.checks }, () => {}],
   ["timeout", { outcome: "limit", limit: "timeout" }, (fake) => { fake.changes.start = async () => ({ kind: "timeout" }); }],
   ["memory_limit", { outcome: "limit", limit: "resource" }, (fake) => { fake.changes.exit.OOMKilled = true; }],
+  ["shim exit 90", { outcome: "limit", limit: "resource" }, (fake) => { fake.changes.exit.ExitCode = 90; }],
   ["output_limit", { outcome: "limit", limit: "resource" }, (fake) => { fake.changes.start = async () => ({ kind: "stdout_limit" }); }],
   ["nonzero_exit", { outcome: "error", error: "permanent" }, (fake) => { fake.changes.exit.ExitCode = 4; }],
   ["runtime_error", { outcome: "error", error: "sandbox" }, (fake) => { fake.faults.inspect = () => { throw new Error("Synthetic"); }; }],

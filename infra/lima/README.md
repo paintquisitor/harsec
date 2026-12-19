@@ -120,20 +120,25 @@ Profil `docker-desktop-dev` służy wyłącznie do testów deweloperskich
 (`SH_SANDBOX_BACKEND=docker-desktop-dev npm run test:sandbox` na Macu).
 Nigdy nie dopuszcza audytu.
 
+## Dopuszczanie skanerów
+
+- Przypięty obraz musi zawierać powłokę POSIX `/bin/sh` oraz `/bin/busybox` z poleceniem `timeout`.
+- Skaner musi kończyć się niezerowym kodem po każdym błędzie zasobów lub nieprawidłowym zakończeniu procesu roboczego. Zweryfikuj to osobno dla każdego skanera przed dopuszczeniem (C13).
+- Skanery z obrazami distroless wymagają osobnego ADR, np. dla obrazu pochodnego ze statycznym BusyBoxem.
+- Preflight i zadania korzystają z tego samego obrazu. Jeśli konfiguracja zacznie obsługiwać różne obrazy dla poszczególnych zadań, każdy obraz musi przejść preflight przed uruchomieniem zadań.
+
 ## Ograniczenia
 
-**C11. Utrata powiadomienia o OOM.** Jądro zawsze egzekwuje limit pamięci.
-Jeśli zabije proces główny, obowiązuje zasada fail-closed. Gdy Docker
-w trybie rootless nie odnotuje `OOMKilled`, Harness zgłosi błąd trwały
-(`nonzero_exit` → `invalid_result`). Testy akceptują oba rodzaje błędu
-wyłącznie dla profilu `rootless-linux`. Jeśli jądro zabije tylko proces
-potomny, a proces główny zakończy się kodem 0, utrata powiadomienia może
-pozostawić zadanie w stanie `completed` z niepełnym wynikiem skanowania.
-Otwarte wymaganie przed rejestracją dowolnego skanera wieloprocesowego to
-zaufany skrypt startowy z przypiętego obrazu. Po zakończeniu działania
-skanera skrypt musi odczytać licznik `oom_kill` z
-`/sys/fs/cgroup/memory.events` i wymusić niezerowy kod wyjścia, jeśli
-licznik jest większy od zera.
+**C11. Utrata powiadomienia o zabiciu skryptu startowego przez OOM.**
+Jeśli OOM zabije skrypt startowy (PID 1), skrypt kończy się bez odczytu
+liczników. Gdy Docker zgubi flagę `OOMKilled`, zadanie kończy się jako
+`failed` z powodem `nonzero_exit` (w schedulerze `invalid_result`) i
+nigdy jako `completed`. Nieczytelne liczniki oznaczają kod 91 i
+`runtime_error`. Scheduler zapisuje `runtime_error` jako `sandbox_error`
+i ponawia zadanie do wyczerpania limitu prób. Jeśli Docker zgłosi
+`OOMKilled: true` wraz z kodem 91, pierwszeństwo ma flaga Dockera
+i wynikiem jest `memory_limit`. Jeśli skaner zawiesi się po OOM, limit
+czasu harnessu kończy zadanie z powodem `timeout`.
 
 **C12. Współdzielone urządzenia w trybie rootless.** Sześć montowań
 urządzeń współdzieli i-węzły `devtmpfs` gościa między wszystkimi
@@ -143,6 +148,13 @@ Umożliwia to kanał boczny lub ukryty między sandboxami, bez ucieczki
 z kontenera. Ryzyko rezydualne dla statycznych, zaufanych skanerów jest
 niskie. Oceń je ponownie przed wdrożeniem `dynamic-local` lub równoległym
 uruchamianiem skanerów dla wielu użytkowników.
+
+**C13. Częściowy wynik po ukrytym błędzie zasobów.** Jeśli skaner ukryje
+błąd zasobów bez zabicia przez OOM, zadanie może zakończyć się jako
+`completed` z częściowym wynikiem. Przykłady to `ENOMEM` bez zabicia
+przez OOM, proces potomny zabity przez `SIGXFSZ`, `fork` zwracający
+`EAGAIN` przy `pids.max`, `ENOSPC` na `/tmp` lub `/out` albo
+awaria procesu roboczego, po której proces główny zwraca 0.
 
 - Rootless Docker nie zapewnia polityki MAC dla poszczególnych kontenerów.
   Decyzja właściciela O1 pozostaje otwarta.
